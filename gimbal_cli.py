@@ -228,7 +228,7 @@ def cli_approve(path, diff):
 harness.approve = cli_approve
 
 def tool_label(name, args):
-    return f"{name}({args.get('path') or args.get('query', '')})"
+    return f"{name}({args.get('path') or args.get('query') or args.get('command', '')})"
 
 def preview(out):
     n = out.count("\n") + 1 if out else 0

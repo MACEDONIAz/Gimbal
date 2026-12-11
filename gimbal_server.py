@@ -52,7 +52,7 @@ SCRIPT = r"""<script>
       r = await send(r.needs);
       if (r.needs) return { out: 'Error: the file changed during approval. Read it again.', bad: true };
     }
-    note((r.error ? '⚠ ' : '📄 ') + name + ' ' + (args.path || args.query || '') + (r.error ? ': ' + r.error : ''));
+    note((r.error ? '⚠ ' : '📄 ') + name + ' ' + (args.path || args.query || args.command || '') + (r.error ? ': ' + r.error : ''));
     return r.error ? { out: 'Error: ' + r.error, bad: true } : { out: r.out };
   }
 

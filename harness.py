@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gimbal Harness: a local coding agent for Windows, Linux and Android (Termux)."""
-import argparse, difflib, json, os, secrets, threading, urllib.error, urllib.request, webbrowser
+import argparse, difflib, json, os, secrets, subprocess, threading, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -22,6 +22,7 @@ TOOLS = [
     tool("read_file", "Read a UTF-8 text file.", path="File path"),
     tool("write_file", "Create or overwrite a file.", path="File path", content="Full new content"),
     tool("edit_file", "Replace text that occurs exactly once.", path="File path", old="Exact old text", new="New text"),
+    tool("run_command", "Run a shell command in the workspace.", command="Shell command to run", timeout="Optional timeout in seconds (default: 30)"),
 ]
 
 # ---------- filesystem ----------
@@ -36,6 +37,42 @@ def load(p):
         raise ValueError("file is too large (400 KB limit)")
     raw = p.read_bytes().decode("utf-8")
     return raw.replace("\r\n", "\n"), "\r\n" in raw
+
+def run_command(command, timeout=30):
+    """Run a shell command with the workspace as its working directory."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must not be empty")
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        raise ValueError("timeout must be a positive number")
+    if seconds <= 0:
+        raise ValueError("timeout must be a positive number")
+    try:
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=seconds,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(f"Command timed out after {seconds:g} seconds") from e
+    except OSError as e:
+        raise RuntimeError(f"Could not run command: {e}") from e
+
+    parts = []
+    if result.stdout:
+        parts.append(result.stdout.rstrip("\r\n"))
+    if result.stderr:
+        parts.append(result.stderr.rstrip("\r\n"))
+    if result.returncode:
+        parts.append(f"Exit code: {result.returncode}")
+    out = "\n".join(part for part in parts if part)
+    if len(out) > 400_000:
+        out = out[:400_000] + "\n... (output truncated)"
+    return out or "(no output)"
 
 def run_tool(name, a):
     if name == "list_files":
@@ -55,6 +92,14 @@ def run_tool(name, a):
                 except (OSError, ValueError):
                     pass
         return "\n".join(hits) or "No matches."
+    if name == "run_command":
+        command = a.get("command")
+        timeout = a.get("timeout", 30)
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command must not be empty")
+        if not approve("command: " + command, "$ " + command):
+            return "The user rejected this command."
+        return run_command(command, timeout)
     p = safe(a["path"])
     if name == "read_file":
         return load(p)[0][:100_000]
