@@ -1,4 +1,4 @@
-# Readme for the current folder
+# Switchboard
 
 ### What this project is
 This is a **local coding agent called "Switchboard"**. It runs in-browser and uses an LLM (via OpenAI/Anthropic APIs or a local engine) to help you work on code inside your workspace. The agent can:
