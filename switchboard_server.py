@@ -6,6 +6,7 @@ from pathlib import Path
 import harness
 
 HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "config.json"   # may hold an API key; never exposed to the agent
 call = threading.local()
 
 class NeedsApproval(Exception): pass
@@ -134,7 +135,7 @@ class Handler(harness.Handler):
             call.approved = body.get("approved")
             if name in ("read_file", "write_file", "edit_file"):
                 p = harness.safe(args["path"])
-                if p == CHATS or (name != "read_file" and p in (UI, Path(__file__).resolve())): raise ValueError("this path is protected")
+                if p in (CHATS, CONFIG) or (name != "read_file" and p in (UI, Path(__file__).resolve())): raise ValueError("this path is protected")
             with lock:
                 out = harness.run_tool(name, args)
             self.reply(200, {"out": out})
