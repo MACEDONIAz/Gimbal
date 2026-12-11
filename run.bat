@@ -1,0 +1,1 @@
+py switchboard_server.py %*

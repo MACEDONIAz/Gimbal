@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Serves switchboard.html and runs its file commands. Needs harness.py beside it."""
+import argparse, hashlib, json, os, secrets, threading, webbrowser
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import harness
+
+HERE = Path(__file__).resolve().parent
+call = threading.local()
+
+class NeedsApproval(Exception): pass
+
+def approve(path, diff):
+    key = hashlib.sha256(f"{path}\0{diff}".encode()).hexdigest()
+    if call.approved == key: return True
+    raise NeedsApproval(key, diff[:60_000])
+
+harness.approve = approve
+chats_lock = threading.Lock()
+
+def read_chats():
+    try: return json.loads(CHATS.read_text(encoding="utf-8"))
+    except FileNotFoundError: return {}
+
+SCRIPT = r"""<script>
+(() => {
+  const token = location.hash.slice(1), plain = request;
+  const dlg = document.createElement('dialog');
+  dlg.style.cssText = 'margin:auto;width:min(720px,94vw);padding:16px;border-radius:12px;background:var(--surface);color:var(--text);border:1px solid var(--border)';
+  dlg.innerHTML = '<form method="dialog"><b></b><pre style="max-height:50vh;overflow:auto;font-size:12px;margin:10px 0"></pre><button class="btn btn-primary btn-sm" value="yes">Apply change</button> <button class="btn btn-secondary btn-sm" value="no">Reject</button></form>';
+  document.body.append(dlg);
+
+  const ask = (path, diff) => new Promise(done => {
+    dlg.querySelector('b').textContent = 'Change ' + path + '?';
+    dlg.querySelector('pre').textContent = diff;
+    dlg.returnValue = '';
+    dlg.onclose = () => done(dlg.returnValue === 'yes');
+    dlg.showModal();
+  });
+
+  const note = (text) => { removeTyping(); addMessageToUI('assistant', text); showTyping(); };
+
+  async function runTool(name, args) {
+    const send = async (approved) => {
+      const r = await fetch('/tool', { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify({ name, args, approved }) });
+      return r.json();
+    };
+    let r = await send();
+    if (r.needs) {
+      if (!await ask(args.path, r.diff)) { note('✋ Rejected ' + args.path); return { out: 'The user rejected this change.' }; }
+      r = await send(r.needs);
+      if (r.needs) return { out: 'Error: the file changed during approval. Read it again.', bad: true };
+    }
+    note((r.error ? '⚠ ' : '📄 ') + name + ' ' + (args.path || args.query || '') + (r.error ? ': ' + r.error : ''));
+    return r.error ? { out: 'Error: ' + r.error, bad: true } : { out: r.out };
+  }
+
+  const TOOLS = __TOOLS__;
+  const addUsage = (total, u = {}) => { for (const k in u) if (typeof u[k] === 'number') total[k] = (total[k] || 0) + u[k]; };
+
+  request = async function (path, body) {
+    if (!sending || !body) return plain(path, body);
+    const type = apiType, origin = originId(), chat = messages, usage = {};
+    const defs = TOOLS.map(t => type === 'anthropic' ? { name: t.name, description: t.description, input_schema: t.schema }
+      : type === 'responses' ? { type: 'function', name: t.name, description: t.description, parameters: t.schema }
+      : { type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } });
+    body.tools = [...(body.tools || []), ...defs];
+    let used = false;
+    for (let step = 0; step < 25; step++) {
+      const d = await plain(path, body);
+      if (chat !== messages || origin !== originId()) throw new Error('Stopped: the chat or connection changed.');
+      if (d.error) throw new Error(d.error.message);
+      addUsage(usage, d.usage);
+      const m = d.choices?.[0]?.message;
+      const calls = type === 'anthropic' ? d.content.filter(c => c.type === 'tool_use').map(c => [c.id, c.name, c.input])
+        : type === 'responses' ? d.output.filter(i => i.type === 'function_call').map(i => [i.call_id, i.name, i.arguments])
+        : (m?.tool_calls || []).map(c => [c.id, c.function.name, c.function.arguments]);
+      if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || d.choices?.[0]?.finish_reason === 'length') {
+        if (calls.length) throw new Error('Reply was cut off mid-command. Raise Max tokens.');
+      }
+      if (!calls.length) {
+        // The tool steps aren't kept in history, so don't replay reasoning that depends on them.
+        if (used && d.content) d.content = d.content.filter(c => !c.type.includes('thinking'));
+        if (used && d.output) d.output = d.output.filter(i => i.type === 'message').map(i => ({ type: 'message', role: 'assistant', content: i.content }));
+        d.usage = usage;
+        return d;
+      }
+      used = true;
+      const results = [];
+      for (const [id, name, raw] of calls) {
+        let res;
+        try { res = await runTool(name, typeof raw === 'string' ? JSON.parse(raw) : raw); }
+        catch (e) { res = { out: 'Error: ' + e.message, bad: true }; note('⚠ ' + name + ': ' + e.message); }
+        results.push({ id, ...res });
+      }
+      if (chat !== messages) throw new Error('Stopped: the chat was reset.');
+      if (type === 'anthropic') {
+        body.messages.push({ role: 'assistant', content: d.content },
+          { role: 'user', content: results.map(r => ({ type: 'tool_result', tool_use_id: r.id, content: r.out, is_error: !!r.bad })) });
+      } else if (type === 'responses') {
+        const outs = results.map(r => ({ type: 'function_call_output', call_id: r.id, output: r.out }));
+        if (body.store) { body.previous_response_id = d.id; body.input = outs; }
+        else body.input.push(...d.output, ...outs);
+      } else {
+        body.messages.push({ role: 'assistant', content: m.content ?? null, tool_calls: m.tool_calls },
+          ...results.map(r => ({ role: 'tool', tool_call_id: r.id, content: r.out })));
+      }
+    }
+    throw new Error('Reached the 25-step limit.');
+  };
+})();
+</script>
+"""
+
+class Handler(harness.Handler):
+    def do_GET(self):
+        if self.path == "/chats":
+            if not self.allowed(): return self.reply(403, {"error": "forbidden"})
+            try:
+                with chats_lock: return self.reply(200, read_chats())
+            except Exception as e:
+                return self.reply(500, {"error": f"{CHATS.name}: {e}"})
+        if self.path != "/": return self.reply(404, {"error": "not found"})
+        script = SCRIPT.replace("__TOOLS__", json.dumps(harness.TOOLS))
+        head, tag, tail = UI.read_text(encoding="utf-8").rpartition("</body>")
+        self.reply(200, head + script + tag + tail, "text/html")
+
+    def do_POST(self):
+        if self.path not in ("/tool", "/chats") or not self.allowed(): return self.reply(403, {"error": "forbidden"})
+        if self.path == "/chats": return self.save_chat()
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            name, args = body["name"], body["args"]
+            call.approved = body.get("approved")
+            if name in ("read_file", "write_file", "edit_file"):
+                p = harness.safe(args["path"])
+                if p == CHATS or (name != "read_file" and p in (UI, Path(__file__).resolve())): raise ValueError("this path is protected")
+            with lock:
+                out = harness.run_tool(name, args)
+            self.reply(200, {"out": out})
+        except NeedsApproval as e:
+            self.reply(200, {"needs": e.args[0], "diff": e.args[1]})
+        except Exception as e:
+            self.reply(200, {"error": str(e)})
+
+    def save_chat(self):
+        """Adds, replaces or (chat = null) deletes one chat, so two tabs don't erase each other's."""
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with chats_lock:
+                chats = read_chats()   # a damaged file raises here, so it is never overwritten
+                if body["chat"] is None: chats.pop(body["id"], None)
+                else: chats[body["id"]] = body["chat"]
+                tmp = CHATS.with_name(CHATS.name + ".tmp")
+                tmp.write_text(json.dumps(chats, indent=1), encoding="utf-8")
+                os.replace(tmp, CHATS)   # a crash mid-write leaves the old file intact
+            self.reply(200, {})
+        except Exception as e:
+            self.reply(500, {"error": str(e)})
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=".", help="workspace folder")
+    ap.add_argument("--ui", default=str(HERE / "switchboard.html"))
+    ap.add_argument("--chats", default=str(HERE / "chats.json"), help="saved chats file")
+    ap.add_argument("--port", type=int, default=6969)
+    a = ap.parse_args()
+    harness.ROOT, UI = Path(a.root).expanduser().resolve(), Path(a.ui).expanduser().resolve()
+    CHATS = Path(a.chats).expanduser().resolve()
+    if not harness.ROOT.is_dir() or not UI.is_file(): ap.error("workspace folder or switchboard.html not found")
+    harness.TOKEN, lock = secrets.token_urlsafe(24), threading.Lock()
+    server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    url = f"http://127.0.0.1:{a.port}/#{harness.TOKEN}"
+    print(f"Workspace: {harness.ROOT}\nOpen: {url}", flush=True)
+    webbrowser.open(url)
+    try: server.serve_forever()
+    except KeyboardInterrupt: pass
