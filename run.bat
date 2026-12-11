@@ -1,3 +1,3 @@
 @echo off
-py switchboard_cli.py %*
+py gimbal_cli.py %*
 if errorlevel 1 pause
