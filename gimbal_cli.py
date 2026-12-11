@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switchboard launcher: asks for CLI or web mode, and runs the terminal agent.
+"""Gimbal launcher: asks for CLI or web mode, and runs the terminal agent.
 
 Reuses harness.py (tools + model APIs). config.json is generated on first run.
 """
@@ -155,7 +155,7 @@ def choose_model(api, base, key, default):
         else: print(red("  A model name is required."))
 
 def wizard(cfg, first_run):
-    print(bold("\nSwitchboard setup" if first_run else "\nSwitchboard settings"))
+    print(bold("\nGimbal setup" if first_run else "\nGimbal settings"))
     print(dim(f"  Saved to {CONFIG}. Press Enter to keep the value in [brackets].\n"))
     new = dict(cfg)
     new["api"] = pick("API format:", [("anthropic", "Anthropic Messages"), ("responses", "OpenAI Responses"),
@@ -289,7 +289,7 @@ def read_input():
 
 def run_cli(cfg):
     configure_harness(cfg)
-    print(bold("\nSwitchboard CLI") + dim(f"  {cfg['model']} ({cfg['api']})"))
+    print(bold("\nGimbal CLI") + dim(f"  {cfg['model']} ({cfg['api']})"))
     print(dim(f"  Workspace: {harness.ROOT}"))
     if not harness.KEY and cfg["api"] == "anthropic" and not cfg["base"]:
         print(yellow("  No API key found. Run run.bat --setup, or set HARNESS_API_KEY."))
@@ -328,7 +328,7 @@ def run_cli(cfg):
 
 # ---------- web mode ----------
 def launch_web(cfg):
-    cmd = [sys.executable, str(HERE / "switchboard_server.py"), "--root", str(resolve_root(cfg)), "--port", str(OVERRIDE.get("port") or cfg["port"])]
+    cmd = [sys.executable, str(HERE / "gimbal_server.py"), "--root", str(resolve_root(cfg)), "--port", str(OVERRIDE.get("port") or cfg["port"])]
     print(dim(f"\n  Starting web server (Ctrl+C to stop)…"))
     try: subprocess.call(cmd)
     except KeyboardInterrupt: pass
@@ -336,7 +336,7 @@ def launch_web(cfg):
 # ---------- main ----------
 def menu(cfg):
     other = "web" if cfg["default_mode"] == "cli" else "cli"
-    print(bold("\nSwitchboard") + dim(f"  workspace: {resolve_root(cfg)}"))
+    print(bold("\nGimbal") + dim(f"  workspace: {resolve_root(cfg)}"))
     opts = {"c": "CLI  - chat with the agent in this terminal",
             "w": "Web  - open the browser UI",
             "s": "Setup - change settings",
@@ -348,7 +348,7 @@ def menu(cfg):
         if a in opts: return {"c": "cli", "w": "web", "s": "setup", "q": "quit"}[a]
 
 def main():
-    ap = argparse.ArgumentParser(description="Switchboard launcher")
+    ap = argparse.ArgumentParser(description="Gimbal launcher")
     ap.add_argument("--cli", action="store_true", help="skip the menu and start the CLI")
     ap.add_argument("--web", action="store_true", help="skip the menu and start the web server")
     ap.add_argument("--setup", action="store_true", help="re-run the settings wizard")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serves switchboard.html and runs its file commands. Needs harness.py beside it."""
+"""Serves gimbal.html and runs its file commands. Needs harness.py beside it."""
 import argparse, hashlib, json, os, secrets, threading, webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -162,13 +162,13 @@ class Handler(harness.Handler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".", help="workspace folder")
-    ap.add_argument("--ui", default=str(HERE / "switchboard.html"))
+    ap.add_argument("--ui", default=str(HERE / "gimbal.html"))
     ap.add_argument("--chats", default=str(HERE / "chats.json"), help="saved chats file")
     ap.add_argument("--port", type=int, default=6969)
     a = ap.parse_args()
     harness.ROOT, UI = Path(a.root).expanduser().resolve(), Path(a.ui).expanduser().resolve()
     CHATS = Path(a.chats).expanduser().resolve()
-    if not harness.ROOT.is_dir() or not UI.is_file(): ap.error("workspace folder or switchboard.html not found")
+    if not harness.ROOT.is_dir() or not UI.is_file(): ap.error("workspace folder or gimbal.html not found")
     harness.TOKEN, lock = secrets.token_urlsafe(24), threading.Lock()
     server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/#{harness.TOKEN}"

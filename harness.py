@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switchboard Harness: a local coding agent for Windows, Linux and Android (Termux)."""
+"""Gimbal Harness: a local coding agent for Windows, Linux and Android (Termux)."""
 import argparse, difflib, json, os, secrets, threading, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -185,7 +185,7 @@ def turn(text):
 
 # ---------- web server ----------
 PAGE = r"""<!doctype html><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Switchboard Harness</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Gimbal Harness</title>
 <style>
 :root{color-scheme:light dark;--bg:#eef1f0;--card:#fff;--ink:#17211f;--line:#c9d1ce;--jack:#0f6e63}
 @media(prefers-color-scheme:dark){:root{--bg:#141b1a;--card:#1e2726;--ink:#e4ecea;--line:#384442;--jack:#5fc9b8}}
