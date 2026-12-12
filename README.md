@@ -79,6 +79,8 @@ python gimbal_server.py --root "path/to/project"
 
 **File changes** show a coloured diff and prompt `y / n / a(lways)`. Press `Ctrl+C` to interrupt a running turn.
 
+**Attach files:** Drag one or more files from your file manager into the CLI prompt and press Enter. The terminal pastes their paths; Gimbal includes the UTF-8 text contents with your request. Files must be inside the configured workspace.
+
 The API key can also come from the `HARNESS_API_KEY` environment variable (takes priority over `config.json`). Note: The agent cannot read or edit `config.json`.
 
 ---
