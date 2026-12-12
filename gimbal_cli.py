@@ -381,6 +381,11 @@ def launch_web(cfg):
     try: subprocess.call(cmd)
     except KeyboardInterrupt: pass
 
+def launch_acp(cfg):
+    configure_harness(cfg)
+    import acp
+    acp.main()
+
 # ---------- main ----------
 def menu(cfg):
     other = "web" if cfg["default_mode"] == "cli" else "cli"
@@ -399,6 +404,7 @@ def main():
     ap = argparse.ArgumentParser(description="Gimbal launcher")
     ap.add_argument("--cli", action="store_true", help="skip the menu and start the CLI")
     ap.add_argument("--web", action="store_true", help="skip the menu and start the web server")
+    ap.add_argument("--acp", action="store_true", help="run as an Agent Client Protocol stdio agent")
     ap.add_argument("--setup", action="store_true", help="re-run the settings wizard")
     ap.add_argument("--root", help="workspace folder for this run only")
     ap.add_argument("--port", type=int, help="web port for this run only")
@@ -409,12 +415,13 @@ def main():
             cfg = wizard(cfg or dict(DEFAULTS), first_run=cfg is None)
         if a.root: OVERRIDE["root"] = a.root
         if a.port: OVERRIDE["port"] = a.port
-        mode = "cli" if a.cli else "web" if a.web else menu(cfg)
+        mode = "acp" if a.acp else "cli" if a.cli else "web" if a.web else menu(cfg)
         while mode == "setup":
             cfg = wizard(cfg, first_run=False)
             mode = menu(cfg)
         if mode == "cli": run_cli(cfg)
         elif mode == "web": launch_web(cfg)
+        elif mode == "acp": launch_acp(cfg)
     except ConfigError as e:
         print(red(f"\nConfig problem: {e}"))
         print(f"Fix {CONFIG} by hand, or delete it to run setup again.")

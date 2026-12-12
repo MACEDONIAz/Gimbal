@@ -101,6 +101,7 @@ The API key can also come from the `HARNESS_API_KEY` environment variable (takes
 - `--setup` — Re-run the setup wizard
 - `--root PATH` — Override workspace root for one run
 - `--port PORT` — Override server port (default: 6969)
+- `--acp` — Run Gimbal as a newline-delimited JSON-RPC Agent Client Protocol (ACP) agent on stdio
 
 ---
 
