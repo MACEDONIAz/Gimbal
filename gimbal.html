@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Gimbal</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <style>
     :root, [data-theme="light"] {
       --bg: #f7f7f8;
@@ -734,6 +735,7 @@
     const MAX_FILE_SIZE = 10 * 1024 * 1024;
     const MAX_EPUB_SIZE = 50 * 1024 * 1024;
     const MAX_DOCX_SIZE = 20 * 1024 * 1024;
+    const MAX_PDF_SIZE = 20 * 1024 * 1024;
     const MAX_FILES = 5;
 
     let apiType = APIS[safeLocal.get('api_type')] ? safeLocal.get('api_type') : 'anthropic';
@@ -1092,6 +1094,9 @@
     function isDocxFile(file) {
       return file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || /\.docx$/i.test(file.name);
     }
+    function isPdfFile(file) {
+      return file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    }
     function isTextLikeFile(file) {
       if (file.type.startsWith('text/')) return true;
       return /\.(txt|md|csv|json|xml|yaml|yml|html?|tsv|log|ini|toml|srt|vtt)$/i.test(file.name);
@@ -1125,6 +1130,19 @@
             renderFilePreview(); autoResize();
             showToast(`Extracted ${text.length.toLocaleString()} chars from "${file.name}".`);
           } catch (err) { showToast(`DOCX error: ${err.message}`); }
+          continue;
+        }
+
+        if (isPdfFile(file)) {
+          if (file.size > MAX_PDF_SIZE) { showToast(`"${file.name}" exceeds 20 MB.`); continue; }
+          try {
+            showToast(`Parsing PDF "${file.name}"…`);
+            const buf = await file.arrayBuffer();
+            const text = await extractPdfText(buf);
+            pendingFiles.push({ file, mediaType: 'application/pdf', name: file.name, extractedText: text, charCount: text.length, kind: 'pdf' });
+            renderFilePreview(); autoResize();
+            showToast(`Parsed ${text.length.toLocaleString()} chars from "${file.name}".`);
+          } catch (err) { showToast(`PDF error: ${err.message}`); }
           continue;
         }
 
@@ -1274,6 +1292,34 @@
     }
 
     // ============================================================
+    //  PDF
+    // ============================================================
+    async function extractPdfText(arrayBuffer) {
+      if (typeof pdfjsLib === 'undefined') throw new Error('PDF.js library failed to load');
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      const pdf = await pdfjsLib.getDocument({
+        data: new Uint8Array(arrayBuffer),
+        isEvalSupported: false,
+      }).promise;
+      const pages = [];
+      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+        const page = await pdf.getPage(pageNumber);
+        const content = await page.getTextContent();
+        const text = content.items
+          .map(item => item.str || '')
+          .join(' ')
+          .replace(/[ \t]+/g, ' ')
+          .replace(/\s+\n/g, '\n')
+          .trim();
+        pages.push(`--- Page ${pageNumber} ---\n${text}`);
+      }
+      const result = pages.join('\n\n').trim();
+      if (!result) throw new Error('No readable text found in PDF');
+      return result;
+    }
+
+    // ============================================================
     //  MESSAGES
     // ============================================================
     function addMessageToUI(role, text, fileNames = [], usage = null) {
@@ -1333,7 +1379,10 @@
       const blocks = [];
       for (const pf of pendingFiles) {
         if (pf.extractedText !== undefined) {
-          const label = pf.kind === 'epub' ? 'EPUB book' : pf.kind === 'docx' ? 'DOCX document' : 'File';
+          const label = pf.kind === 'epub' ? 'EPUB book'
+            : pf.kind === 'docx' ? 'DOCX document'
+            : pf.kind === 'pdf' ? 'PDF document'
+            : 'File';
           blocks.push({ type: 'text', text: `[${label}: ${pf.name}]\n${pf.extractedText}` });
         } else if (pf.mediaType.startsWith('image/')) {
           blocks.push({ type: 'image', source: { type: 'base64', media_type: pf.mediaType, data: pf.base64 } });
