@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gimbal Harness: a local coding agent for Windows, Linux and Android (Termux)."""
-import argparse, difflib, json, os, secrets, subprocess, threading, urllib.error, urllib.request, webbrowser
+import argparse, difflib, json, os, secrets, shutil, subprocess, threading, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -20,6 +20,7 @@ TOOLS = [
     tool("list_files", "List one folder.", path="Folder, '.' for the root"),
     tool("search_files", "Find lines containing some text.", query="Text to find"),
     tool("read_file", "Read a UTF-8 text file.", path="File path"),
+    tool("parse_pdf", "Extract text from a PDF file.", path="PDF file path"),
     tool("write_file", "Create or overwrite a file.", path="File path", content="Full new content"),
     tool("edit_file", "Replace text that occurs exactly once.", path="File path", old="Exact old text", new="New text"),
     tool("run_command", "Run a shell command in the workspace.", command="Shell command to run", timeout="Optional timeout in seconds (default: 30)"),
@@ -37,6 +38,75 @@ def load(p):
         raise ValueError("file is too large (400 KB limit)")
     raw = p.read_bytes().decode("utf-8")
     return raw.replace("\r\n", "\n"), "\r\n" in raw
+
+def parse_pdf(p):
+    """Extract text from a PDF using an installed PDF library or pdftotext."""
+    p = p.resolve()
+    if not p.is_file():
+        raise ValueError("PDF file not found")
+    if p.stat().st_size > 50 * 1024 * 1024:
+        raise ValueError("PDF is too large (50 MB limit)")
+
+    reader = None
+    reader_error = None
+    for module_name in ("pypdf", "PyPDF2"):
+        try:
+            module = __import__(module_name)
+            reader = module.PdfReader(str(p))
+            break
+        except ImportError:
+            continue
+        except Exception as e:
+            reader_error = e
+
+    if reader is not None:
+        try:
+            if getattr(reader, "is_encrypted", False):
+                try:
+                    reader.decrypt("")
+                except Exception:
+                    raise ValueError("PDF is encrypted")
+            pages = []
+            for index, page in enumerate(reader.pages, 1):
+                try:
+                    text = page.extract_text() or ""
+                except Exception as e:
+                    text = ""
+                text = text.strip()
+                pages.append(f"--- Page {index} ---\n{text}" if text else f"--- Page {index} ---\n")
+            text = "\n\n".join(pages).strip()
+            if not text:
+                raise ValueError("No readable text found in PDF")
+            return text
+        except ValueError:
+            raise
+        except Exception as e:
+            reader_error = e
+
+    if shutil.which("pdftotext"):
+        try:
+            result = subprocess.run(
+                ["pdftotext", "-layout", str(p), "-"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or "pdftotext could not read the PDF")
+            text = result.stdout.strip()
+            if not text:
+                raise ValueError("No readable text found in PDF")
+            return text
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("PDF parsing timed out")
+        except OSError as e:
+            raise RuntimeError("Could not run pdftotext: " + str(e))
+
+    detail = f" ({reader_error})" if reader_error else ""
+    raise RuntimeError(
+        "No PDF parser available" + detail +
+        ". Install pypdf with 'pip install pypdf' or install pdftotext."
+    )
 
 def run_command(command, timeout=30):
     """Run a shell command with the workspace as its working directory."""
@@ -101,7 +171,22 @@ def run_tool(name, a):
             return "The user rejected this command."
         return run_command(command, timeout)
     p = safe(a["path"])
+    if name == "parse_pdf":
+        text = parse_pdf(p)
+        if len(text) > 400_000:
+            text = text[:400_000] + "\n... (PDF text truncated)"
+        return text
     if name == "read_file":
+        if p.is_file() and p.stat().st_size <= 50 * 1024 * 1024:
+            with p.open("rb") as f:
+                signature = f.read(5)
+        else:
+            signature = b""
+        if p.suffix.lower() == ".pdf" or signature == b"%PDF-":
+            text = parse_pdf(p)
+            if len(text) > 100_000:
+                text = text[:100_000] + "\n... (PDF text truncated)"
+            return text
         return load(p)[0][:100_000]
     if name not in ("write_file", "edit_file"):
         raise ValueError("unknown tool")
