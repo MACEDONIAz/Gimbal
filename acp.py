@@ -191,6 +191,21 @@ class ACPServer:
         return False
 
     def run_prompt(self, session_id, prompt, request_id):
+        try:
+            self._run_prompt(session_id, prompt, request_id)
+        except ACPError as exc:
+            error = {"code": exc.code, "message": exc.message}
+            if exc.data is not None:
+                error["data"] = exc.data
+            self.respond(request_id, error=error)
+        except Exception as exc:
+            self.respond(request_id, error={
+                "code": -32603,
+                "message": "Internal error",
+                "data": str(exc),
+            })
+
+    def _run_prompt(self, session_id, prompt, request_id):
         session = self.get_session(session_id)
         if session["cancelled"]:
             self.respond(request_id, {"stopReason": "cancelled"})
