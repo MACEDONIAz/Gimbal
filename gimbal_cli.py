@@ -5,6 +5,8 @@ Reuses harness.py (tools + model APIs). config.json is generated on first run.
 """
 import argparse, getpass, json, os, shlex, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
+import re
+import shutil
 import harness
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +64,204 @@ class Spinner:
             sys.stdout.write("\r\033[K" if COLOR else "\r" + " " * 40 + "\r"); sys.stdout.flush()
             self.stop_flag = None
 spinner = Spinner()
+
+# ---------- Markdown rendering ----------
+def _markdown_inline(text, color=True):
+    """Render common inline Markdown for a terminal."""
+    code = []
+
+    def protect_code(match):
+        value = match.group(1)
+        token = f"\x00CODE{len(code)}\x00"
+        code.append(paint("36", value) if color else value)
+        return token
+
+    out = re.sub(r"`([^`\n]+)`", protect_code, text)
+    out = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)",
+                 lambda m: m.group(1), out)
+    out = re.sub(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)",
+                 lambda m: (bold(m.group(1)) if color else m.group(1)) +
+                 (dim(f" ({m.group(2)})") if color else f" ({m.group(2)})"), out)
+    out = re.sub(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__",
+                 lambda m: bold(m.group(1) or m.group(2)) if color else (m.group(1) or m.group(2)), out)
+    out = re.sub(r"~~([^~\n]+)~~",
+                 lambda m: dim(m.group(1)) if color else m.group(1), out)
+    out = re.sub(r"(?<![*_])[*_]([^*_ \n](?:[^*\n]*?[^*_ \n])?)[*_](?![*_])",
+                 lambda m: paint("3", m.group(1)) if color else m.group(1), out)
+    for i, value in enumerate(code):
+        out = out.replace(f"\x00CODE{i}\x00", value)
+    return out
+
+def _markdown_table(rows, color=True):
+    if len(rows) < 2:
+        return []
+    cells = [[cell.strip() for cell in re.split(r"\s*\|\s*", row.strip().strip("|"))] for row in rows]
+    if not cells:
+        return []
+    width = max((len(row) for row in cells), default=0)
+    if width == 0:
+        return []
+    cells = [row + [""] * (width - len(row)) for row in cells]
+    # A separator row (for example, |---|---|) is not table content.
+    if len(cells) > 1 and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells[1]):
+        cells.pop(1)
+    col_widths = [max(len(re.sub(r"\*\*|__|~~|[*_`]", "", cell)) for cell in
+                       [row[i] for row in cells]) for i in range(width)]
+    col_widths = [max(3, n) for n in col_widths]
+    rendered = []
+    for r, row in enumerate(cells):
+        parts = []
+        plain_parts = []
+        for i, cell in enumerate(row):
+            plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cell)
+            plain = re.sub(r"`([^`]+)`", r"\1", plain)
+            plain = re.sub(r"[*_~]", "", plain)
+            padded = plain.ljust(col_widths[i])
+            parts.append(bold(padded) if color and r == 0 else _markdown_inline(cell, color).ljust(col_widths[i]))
+            plain_parts.append(padded)
+        rendered.append("  " + " │ ".join(plain_parts if not color else parts))
+        if r == 0:
+            rendered.append("  " + "─┼─".join("─" * n for n in col_widths))
+    return rendered
+
+def render_markdown(text, color=None, width=None):
+    """Render GFM-style Markdown as readable terminal text.
+
+    Supports headings, emphasis, links, inline/fenced code, lists, quotes,
+    horizontal rules, tables, and plain paragraphs.
+    """
+    color = COLOR if color is None else bool(color)
+    width = width or shutil.get_terminal_size(fallback=(100, 24)).columns
+    if text is None:
+        return ""
+    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    rendered = []
+    i = 0
+    in_fence = False
+    fence_char = ""
+    code_lines = []
+
+    def wrap_paragraph(paragraph):
+        plain = " ".join(line.strip() for line in paragraph)
+        if not plain:
+            return
+        available = max(20, width - 4)
+        words = plain.split()
+        current = ""
+        for word in words:
+            candidate = word if not current else current + " " + word
+            if len(candidate) > available and current:
+                rendered.append("  " + _markdown_inline(current, color))
+                current = word
+            else:
+                current = candidate
+        if current:
+            rendered.append("  " + _markdown_inline(current, color))
+
+    while i < len(lines):
+        line = lines[i]
+        fence = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence:
+                in_fence, fence_char, code_lines = True, marker[0], []
+                i += 1
+                continue
+            if line.strip().startswith(fence_char * len(marker)):
+                for code in code_lines:
+                    rendered.append("  " + (paint("36", code) if color else code))
+                if code_lines:
+                    rendered.append("")
+                in_fence, code_lines = False, []
+                i += 1
+                continue
+
+        if in_fence:
+            code_lines.append(line)
+            i += 1
+            continue
+
+        if not line.strip():
+            if rendered and rendered[-1] != "":
+                rendered.append("")
+            i += 1
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if heading:
+            level = len(heading.group(1))
+            title = heading.group(2).strip()
+            rendered.append("")
+            rendered.append(("  " if level > 1 else "") + (bold(title) if color else title))
+            i += 1
+            continue
+
+        if re.match(r"^\s*(([-*_])\s*){3,}$", line):
+            rendered.append("  " + ("─" * max(3, min(width - 4, 72))))
+            i += 1
+            continue
+
+        quote = re.match(r"^\s*>\s?(.*)$", line)
+        if quote:
+            group = []
+            while i < len(lines):
+                match = re.match(r"^\s*>\s?(.*)$", lines[i])
+                if not match:
+                    break
+                group.append(match.group(1))
+                i += 1
+            text = " ".join(_markdown_inline(x, color) for x in group)
+            rendered.append("  " + (dim("│ ") + text if color else "│ " + text))
+            continue
+
+        unordered = re.match(r"^\s*[-+*]\s+(.*)$", line)
+        ordered = re.match(r"^\s*(\d+)[.)]\s+(.*)$", line)
+        if unordered or ordered:
+            while i < len(lines):
+                item = re.match(r"^\s*[-+*]\s+(.*)$", lines[i])
+                if item:
+                    rendered.append("  " + cyan("•") if color else "  •" + " " + _markdown_inline(item.group(1), color))
+                    i += 1
+                    continue
+                item = re.match(r"^\s*(\d+)[.)]\s+(.*)$", lines[i])
+                if item:
+                    rendered.append("  " + (cyan(f"{item.group(1)}.") if color else f"{item.group(1)}.") + " " + _markdown_inline(item.group(2), color))
+                    i += 1
+                    continue
+                break
+            continue
+
+        if ("|" in line and i + 1 < len(lines)
+                and re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*", lines[i + 1])):
+            table = [line]
+            i += 1
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                table.append(lines[i])
+                i += 1
+            rendered.extend(_markdown_table(table, color))
+            continue
+
+        paragraph = [line.strip()]
+        i += 1
+        while i < len(lines):
+            next_line = lines[i]
+            if not next_line.strip():
+                break
+            if (re.match(r"^#{1,6}\s+", next_line) or re.match(r"^\s*>", next_line)
+                    or re.match(r"^\s*[-+*]\s+", next_line) or re.match(r"^\s*\d+[.)]\s+", next_line)
+                    or re.match(r"^\s*(`{3,}|~{3,})", next_line) or "|" in next_line
+                    or re.match(r"^\s*(([-*_])\s*){3,}$", next_line)):
+                break
+            paragraph.append(next_line.strip())
+            i += 1
+        wrap_paragraph(paragraph)
+
+    if in_fence and code_lines:
+        for code in code_lines:
+            rendered.append("  " + (paint("36", code) if color else code))
+    while rendered and rendered[-1] == "":
+        rendered.pop()
+    return "\n".join(rendered)
 
 # ---------- config ----------
 class ConfigError(Exception): pass
@@ -181,7 +381,7 @@ def wizard(cfg, first_run):
 
 # ---------- CLI agent ----------
 history = []
-state = {"auto": False}
+state = {"auto": False, "markdown": True}
 
 OVERRIDE = {}   # --root / --port for this run only; never written to config.json
 
@@ -243,7 +443,8 @@ def run_turn(text):
             spinner.start()
             try: reply, calls = harness.call_model(history)
             finally: spinner.stop()
-            if reply: print("\n" + reply + "\n")
+            if reply:
+                print("\n" + (render_markdown(reply) if state["markdown"] else reply) + "\n")
             if not calls: return
             results = []
             for cid, name, args in calls:
@@ -265,6 +466,7 @@ def run_turn(text):
 
 HELP = """  /help            this list
   /clear           forget the conversation
+  /markdown        toggle Markdown rendering for replies
   /model [name]    show or change the model (saved)
   /models          fetch the server's model list and pick one (saved)
   /root [path]     show or change the workspace folder (saved, clears chat)
@@ -352,6 +554,9 @@ def run_cli(cfg):
         if cmd in ("exit", "quit", "q"): return
         elif cmd == "help": print(HELP)
         elif cmd == "clear": history.clear(); print(dim("  Conversation cleared."))
+        elif cmd == "markdown":
+            state["markdown"] = not state["markdown"]
+            print(yellow("  Markdown rendering ON.") if state["markdown"] else "  Markdown rendering off.")
         elif cmd == "config": show_config(cfg)
         elif cmd == "auto":
             state["auto"] = not state["auto"]

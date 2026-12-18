@@ -69,6 +69,7 @@ python gimbal_server.py --root "path/to/project"
 
 - `/help` — List available commands
 - `/clear` — Clear the chat history
+- `/markdown` — Toggle Markdown rendering for model replies
 - `/model [name]` — Set the active model name
 - `/models` — Fetch and display available models from the server
 - `/root [path]` — Change workspace root for this session
