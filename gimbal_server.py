@@ -62,6 +62,16 @@ SCRIPT = r"""<script>
   request = async function (path, body) {
     if (!sending || !body) return plain(path, body);
     const type = apiType, origin = originId(), chat = messages, usage = {};
+    let skillPrompt = '';
+    try {
+      const skillResponse = await fetch('/skills', { headers: { 'X-Token': token } });
+      if (skillResponse.ok) skillPrompt = (await skillResponse.json()).prompt || '';
+    } catch (_) {}
+    if (skillPrompt) {
+      if (type === 'anthropic') body.system = body.system ? body.system + '\n\n' + skillPrompt : skillPrompt;
+      else if (type === 'responses') body.instructions = body.instructions ? body.instructions + '\n\n' + skillPrompt : skillPrompt;
+      else body.messages.unshift({ role: 'system', content: skillPrompt });
+    }
     const defs = TOOLS.map(t => type === 'anthropic' ? { name: t.name, description: t.description, input_schema: t.schema }
       : type === 'responses' ? { type: 'function', name: t.name, description: t.description, parameters: t.schema }
       : { type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } });
@@ -121,6 +131,9 @@ class Handler(harness.Handler):
                 with chats_lock: return self.reply(200, read_chats())
             except Exception as e:
                 return self.reply(500, {"error": f"{CHATS.name}: {e}"})
+        if self.path == "/skills":
+            if not self.allowed(): return self.reply(403, {"error": "forbidden"})
+            return self.reply(200, {"prompt": harness.get_system_prompt(harness.ROOT)})
         if self.path != "/": return self.reply(404, {"error": "not found"})
         script = SCRIPT.replace("__TOOLS__", json.dumps(harness.TOOLS))
         head, tag, tail = UI.read_text(encoding="utf-8").rpartition("</body>")

@@ -41,6 +41,13 @@ python gimbal_server.py --root "path/to/project"
 .\gimbal.bat --root "C:\path\to\project"
 ```
 
+### Workspace Skills
+
+Place `skill.md` or `SKILL.md` files anywhere inside the workspace. Gimbal discovers
+them recursively and includes their contents as additional system instructions.
+Directories named `.git`, `node_modules`, `__pycache__`, `.venv`, and `venv` are
+ignored. Each skill file is limited to 400 KB.
+
 ---
 
 ## Project Structure
