@@ -4,6 +4,7 @@
 Reuses harness.py (tools + model APIs). config.json is generated on first run.
 """
 import argparse, getpass, json, os, shlex, subprocess, sys, threading, time, urllib.error, urllib.request
+import itertools
 from pathlib import Path
 import re
 import shutil
@@ -471,7 +472,7 @@ def run_turn(text):
     start = len(history)
     history.append(harness.user_msg(text))
     try:
-        for _ in (range(MAX_STEPS) if MAX_STEPS is not None else __import__("itertools").count()):
+        for _ in (range(MAX_STEPS) if MAX_STEPS is not None else itertools.count()):
             spinner.start()
             try: reply, calls = harness.call_model(history)
             finally: spinner.stop()

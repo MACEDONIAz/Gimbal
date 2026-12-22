@@ -191,6 +191,7 @@ if __name__ == "__main__":
         MAX_STEPS = None if a.max_steps == 0 else a.max_steps
     else:
         MAX_STEPS = 25
+    harness.MAX_STEPS = MAX_STEPS
     harness.ROOT, UI = Path(a.root).expanduser().resolve(), Path(a.ui).expanduser().resolve()
     CHATS = Path(a.chats).expanduser().resolve()
     if not harness.ROOT.is_dir() or not UI.is_file(): ap.error("workspace folder or gimbal.html not found")
