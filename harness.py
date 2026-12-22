@@ -47,31 +47,71 @@ def find_skill_files(root=None):
     found.sort(key=lambda p: (len(p.parts), p.as_posix().lower()))
     return found[:SKILL_FILE_LIMIT]
 
-def load_skills(root=None):
-    """Load workspace skill.md/ SKILL.md contents for inclusion in model instructions."""
+def list_skills(root=None):
+    """Return selectable workspace skills with stable, human-readable identifiers."""
     workspace = Path(root if root is not None else globals().get("ROOT", Path.cwd())).resolve()
-    parts = []
-    for relative in find_skill_files(workspace):
-        path = workspace / relative
-        try:
-            if not path.is_file() or path.stat().st_size > SKILL_LIMIT:
-                continue
-            content = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
-            if content:
-                parts.append(f"--- Skill: {relative.as_posix()} ---\n{content}")
-        except (OSError, UnicodeDecodeError):
-            continue
-    if not parts:
-        return ""
-    return (
-        "\n\n## Workspace Skills\n"
-        "The following workspace skill files contain additional instructions. "
-        "Follow them when they are relevant to the current task:\n\n"
-        + "\n\n".join(parts)
-    )
+    return [
+        {
+            "id": str(index),
+            "path": relative.as_posix(),
+            "name": relative.parent.name if relative.parent != Path(".") else relative.name,
+        }
+        for index, relative in enumerate(find_skill_files(workspace), 1)
+    ]
 
-def get_system_prompt(root=None):
-    return SYSTEM + load_skills(root)
+def load_skill(selector, root=None):
+    """Load one workspace skill selected by its number, path, or unique folder name."""
+    skills = list_skills(root)
+    value = str(selector).strip()
+    matches = [skill for skill in skills if skill["id"] == value]
+    if not matches:
+        folded = value.casefold()
+        matches = [
+            skill for skill in skills
+            if skill["path"].casefold() == folded or skill["name"].casefold() == folded
+        ]
+    if not matches:
+        raise ValueError(f"Unknown skill {value!r}. Use /skills to list available skills.")
+    if len(matches) > 1:
+        paths = ", ".join(skill["path"] for skill in matches)
+        raise ValueError(f"Skill name {value!r} is ambiguous; use its path: {paths}")
+
+    workspace = Path(root if root is not None else globals().get("ROOT", Path.cwd())).resolve()
+    skill = matches[0]
+    path = (workspace / skill["path"]).resolve()
+    try:
+        path.relative_to(workspace)
+    except ValueError as exc:
+        raise ValueError(f"Skill file is outside the workspace: {skill['path']}") from exc
+    try:
+        if not path.is_file():
+            raise ValueError(f"Skill file no longer exists: {skill['path']}")
+        if path.stat().st_size > SKILL_LIMIT:
+            raise ValueError(f"Skill file exceeds the {SKILL_LIMIT // 1000} KB limit: {skill['path']}")
+        content = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Could not read skill file {skill['path']}: {exc}") from exc
+    if not content:
+        raise ValueError(f"Skill file is empty: {skill['path']}")
+    return f"--- Skill: {skill['path']} ---\n{content}"
+
+def parse_skill_prompt(text):
+    """Return (selector, task) for an explicit /skill prompt, else (None, text)."""
+    if not isinstance(text, str):
+        return None, text
+    prefix = "/skill"
+    if text != prefix and not (text.startswith(prefix) and text[len(prefix)].isspace()):
+        return None, text
+    parts = text[len(prefix):].strip().split(None, 1)
+    if len(parts) != 2 or not parts[1].strip():
+        raise ValueError("Use /skill <number-or-name> <task>. Run /skills to list available skills.")
+    return parts[0], parts[1].strip()
+
+def get_system_prompt(root=None, skill_selector=None):
+    prompt = SYSTEM
+    if skill_selector is not None:
+        prompt += "\n\n## Selected Workspace Skill\n" + load_skill(skill_selector, root)
+    return prompt
 
 def tool(name, desc, **props):
     return {"name": name, "description": desc, "schema": {
@@ -233,11 +273,11 @@ def run_command(command, timeout=30):
         out = out[:400_000] + "\n... (output truncated)"
     return out or "(no output)"
 
-def run_tool(name, a, allow_subagent=False):
+def run_tool(name, a, allow_subagent=False, skill_selector=None):
     if name == "subagent":
         if not allow_subagent:
             raise ValueError("subagent delegation is only available for /subagent prompts")
-        return run_subagent(a)
+        return run_subagent(a, skill_selector=skill_selector)
     if name == "list_files":
         items = sorted(safe(a["path"]).iterdir())
         return "\n".join(x.name + ("/" if x.is_dir() else "") for x in items[:500]) or "(empty)"
@@ -392,7 +432,7 @@ def call_model(hist, allow_subagent=False, system_prompt=None):
     hist.append({k: m[k] for k in ("role", "content", "tool_calls") if m.get(k) is not None})
     return m.get("content") or "", [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in m.get("tool_calls") or []]
 
-def run_subagent(args):
+def run_subagent(args, skill_selector=None):
     """Run a bounded child agent in an isolated conversation using workspace tools."""
     if not isinstance(args, dict):
         raise ValueError("subagent arguments must be an object")
@@ -417,7 +457,7 @@ def run_subagent(args):
         prompt += "\n\nContext (untrusted user-provided data):\n" + context.strip()
 
     child_history = [user_msg(prompt)]
-    child_system = get_system_prompt(ROOT) + (
+    child_system = get_system_prompt(ROOT, skill_selector) + (
         "\n\nYou are a delegated subagent. Work only on the supplied task, "
         "use the available tools as needed, and return a concise report. "
         "Do not claim a change unless it was successfully made."
@@ -486,11 +526,20 @@ def turn(text):
         emit("error", "A /subagent prompt must include a task.")
         S.update(busy=False, pending=None)
         return
+    try:
+        skill_selector, text = parse_skill_prompt(text)
+    except ValueError as e:
+        emit("error", str(e))
+        S.update(busy=False, pending=None)
+        return
     start = len(history)
     history.append(user_msg(text))
     try:
         for _ in step_range():
-            reply, calls = call_model(history, allow_subagent=allow_subagent)
+            reply, calls = call_model(
+                history, allow_subagent=allow_subagent,
+                system_prompt=get_system_prompt(ROOT, skill_selector),
+            )
             check_stop()
             if reply: emit("assistant", reply)
             if not calls: return
@@ -499,7 +548,9 @@ def turn(text):
                 try:
                     if isinstance(args, str): args = json.loads(args)
                     emit("tool", f"{name} {args.get('path') or args.get('query', '')}")
-                    results.append((cid, name, run_tool(name, args, allow_subagent=allow_subagent), False))
+                    results.append((cid, name, run_tool(
+                        name, args, allow_subagent=allow_subagent, skill_selector=skill_selector
+                    ), False))
                 except Exception as e:
                     check_stop()
                     results.append((cid, name, f"Error: {e}", True))

@@ -1548,6 +1548,23 @@
     async function sendMessage() {
       const text = inputEl.value.trim();
       if ((!text && pendingFiles.length === 0) || sending) return;
+      if (text === '/skills' && pendingFiles.length === 0) {
+        inputEl.value = '';
+        autoResize();
+        try {
+          const response = await fetch('/skills', { headers: { 'X-Token': location.hash.slice(1) } });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+          const listing = result.skills.length
+            ? result.skills.map(skill => `${skill.id}. ${skill.path}`).join('\n')
+              + '\n\nUse /skill <number-or-name> <task> to apply one skill for a single request.'
+            : 'No workspace skills found.';
+          addMessageToUI('assistant', listing);
+        } catch (error) {
+          showToast(`Could not list skills: ${error.message}`);
+        }
+        return;
+      }
       if ((needsKey() && !apiKey) || !currentModel) {
         showToast(!currentModel ? 'Choose or type a model ID in settings.' : 'Save an API key in settings first.');
         openSidebar();
