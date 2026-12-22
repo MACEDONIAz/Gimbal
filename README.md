@@ -6,7 +6,7 @@ A browser-based local coding agent that leverages LLMs to help you work on code 
 
 ## What is Gimbal?
 
-Gimbal is a **local coding assistant** that runs in your browser and uses an LLM (via OpenAI/Anthropic APIs or local engines) to:
+Gimbal is a **local coding assistant** that runs in your browser and uses an LLM (via OpenAI, Anthropic, Google Gemini APIs, or local engines) to:
 
 - Inspect files (`list_files`, `read_file`, `search_files`)
 - Edit files (`write_file`, `edit_file`)
@@ -122,9 +122,11 @@ The API key can also come from the `HARNESS_API_KEY` environment variable (takes
 ## Configuration & Settings
 
 ### Connection Settings
-- **API Format**: Choose between *Anthropic Messages*, *OpenAI Responses*, or *Chat Completions*
+- **API Format**: Choose between *Anthropic Messages*, *OpenAI Responses*, *Chat Completions*, or *Google Gemini*
 - **Base URL & API Key**: Enter your LLM provider's base URL and optional key
 - **Model Selection**: Click "Fetch" to load available models; pick by number, narrow with `/text`, press `r` to re-fetch
+
+Gemini uses the Google Generative Language API (`https://generativelanguage.googleapis.com`) and supports model discovery and function calling. Supply a Gemini API key in settings or through `HARNESS_API_KEY`.
 
 ### System Prompt
 Select a preset (Coder, Philosophical, Terse, etc.) or type custom instructions.

@@ -523,6 +523,7 @@
             <option value="anthropic">Anthropic Messages</option>
             <option value="responses">OpenAI Responses</option>
             <option value="chat">OpenAI Chat Completions</option>
+            <option value="gemini">Google Gemini</option>
           </select>
         </div>
         <div class="field">
@@ -731,6 +732,7 @@
       anthropic: { label: 'Messages',  base: 'https://api.anthropic.com', path: '/v1/messages' },
       responses: { label: 'Responses', base: 'https://api.openai.com',    path: '/v1/responses' },
       chat:      { label: 'Chat',      base: 'https://api.openai.com',    path: '/v1/chat/completions' },
+      gemini:    { label: 'Gemini',    base: 'https://generativelanguage.googleapis.com', path: '/v1beta/models' },
     };
     const MAX_FILE_SIZE = 10 * 1024 * 1024;
     const MAX_EPUB_SIZE = 50 * 1024 * 1024;
@@ -837,6 +839,8 @@
         h['anthropic-version'] = '2023-06-01';
         h['anthropic-dangerous-direct-browser-access'] = 'true';
         if (apiKey) h['x-api-key'] = apiKey;
+      } else if (apiType === 'gemini') {
+        if (apiKey) h['x-goog-api-key'] = apiKey;
       } else if (apiKey) h['Authorization'] = 'Bearer ' + apiKey;
       return h;
     }
@@ -857,7 +861,7 @@
     function updateConnectionUI() {
       $('apiTypeSelect').value = apiType;
       $('baseUrlInput').value = baseUrl;
-      $('searchRow').classList.toggle('hidden', apiType === 'chat');
+      $('searchRow').classList.toggle('hidden', apiType === 'chat' || apiType === 'gemini');
       $('thinkRow').classList.toggle('hidden', apiType !== 'anthropic');
       $('cacheRow').classList.toggle('hidden', apiType !== 'anthropic');
       $('storeRow').classList.toggle('hidden', apiType !== 'responses');
@@ -891,7 +895,7 @@
       const dot = $('apiKeyDot');
       dot.className = 'status-dot';
       try {
-        await request('/v1/models');
+        await request(apiType === 'gemini' ? '/v1beta/models?pageSize=1' : '/v1/models');
         dot.classList.add('ok');
         showToast('Connection works.');
       } catch (e) {
@@ -1022,8 +1026,11 @@
       const hint = $('modelsHint');
       $('fetchModelsBtn').disabled = true;
       try {
-        const data = await request('/v1/models');
-        const ids = (Array.isArray(data) ? data : data.data || []).map(m => m.id).filter(Boolean);
+        const data = await request(apiType === 'gemini' ? '/v1beta/models?pageSize=1000' : '/v1/models');
+        const ids = apiType === 'gemini'
+          ? (data.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+            .map(m => (m.name || '').replace(/^models\//, '')).filter(Boolean)
+          : (Array.isArray(data) ? data : data.data || []).map(m => m.id).filter(Boolean);
         if (!ids.length) throw new Error('No models returned');
         populateModelSelect(ids, currentModel);
         badge.textContent = 'api'; badge.className = 'badge ok';
@@ -1419,6 +1426,11 @@
       return responses ? { type: 'input_file', ...file } : { type: 'file', file };
     }
 
+    function toGeminiPart(block) {
+      if (block.type === 'text') return { text: block.text };
+      return { inlineData: { mimeType: block.source.media_type, data: block.source.data } };
+    }
+
     const ADAPTERS = {
       anthropic: {
         build(history, opt) {
@@ -1500,6 +1512,37 @@
           };
         },
       },
+      gemini: {
+        build(history, opt) {
+          const contents = history.map(m => {
+            if (m.role === 'assistant' && m.origin === originId() && m.native) return m.native;
+            if (m.role === 'assistant') return { role: 'model', parts: [{ text: m.content }] };
+            const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content;
+            return { role: 'user', parts: blocks.map(toGeminiPart) };
+          });
+          const p = { contents, generationConfig: { maxOutputTokens: maxTokens } };
+          if (systemPrompt.trim()) p.systemInstruction = { parts: [{ text: systemPrompt }] };
+          if (opt.stop.length) p.generationConfig.stopSequences = opt.stop;
+          const sampling = { ...opt.sampling };
+          if (sampling.top_p !== undefined) {
+            sampling.topP = sampling.top_p;
+            delete sampling.top_p;
+          }
+          Object.assign(p.generationConfig, sampling);
+          return p;
+        },
+        parse(d) {
+          if (d.error) throw new Error(d.error.message);
+          const candidate = d.candidates?.[0] || {};
+          const native = candidate.content || { role: 'model', parts: [] };
+          return {
+            text: (native.parts || []).map(p => p.text || '').join(''),
+            native, input: d.usageMetadata?.promptTokenCount || 0,
+            output: d.usageMetadata?.candidatesTokenCount || 0,
+            note: candidate.finishReason && candidate.finishReason !== 'STOP' ? candidate.finishReason : '',
+          };
+        },
+      },
     };
 
     async function sendMessage() {
@@ -1533,7 +1576,10 @@
           cache: $('cacheOpt').checked, store: $('storeOpt').checked,
         };
         if (apiType === 'anthropic' && opt.sampling.temperature > 1) opt.sampling.temperature = 1;
-        const r = adapter.parse(await request(APIS[apiType].path, adapter.build(messages, opt)), opt);
+        const path = apiType === 'gemini'
+          ? `${APIS.gemini.path}/${encodeURIComponent(currentModel.replace(/^models\//, ''))}:generateContent`
+          : APIS[apiType].path;
+        const r = adapter.parse(await request(path, adapter.build(messages, opt)), opt);
         if (!messages.includes(userMsg)) return; // chat was reset while waiting
         removeTyping();
 

@@ -69,6 +69,11 @@ SCRIPT = r"""<script>
   function appendInstructions(body, type, text) {
     if (type === 'anthropic') body.system = (body.system ? body.system + '\n\n' : '') + text;
     else if (type === 'responses') body.instructions = (body.instructions ? body.instructions + '\n\n' : '') + text;
+    else if (type === 'gemini') {
+      body.systemInstruction ||= { parts: [] };
+      body.systemInstruction.parts ||= [];
+      body.systemInstruction.parts.push({ text: text });
+    }
     else {
       const system = body.messages.find(m => m.role === 'system');
       if (system) system.content += '\n\n' + text;
@@ -79,6 +84,9 @@ SCRIPT = r"""<script>
   function removeInstructions(body, type, text) {
     if (type === 'anthropic') body.system = (body.system || '').replace('\n\n' + text, '');
     else if (type === 'responses') body.instructions = (body.instructions || '').replace('\n\n' + text, '');
+    else if (type === 'gemini') {
+      if (body.systemInstruction?.parts) body.systemInstruction.parts = body.systemInstruction.parts.filter(p => p.text !== text);
+    }
     else {
       const system = body.messages.find(m => m.role === 'system');
       if (system) system.content = system.content.replace('\n\n' + text, '');
@@ -86,7 +94,7 @@ SCRIPT = r"""<script>
   }
 
   function enableSubagent(body, type) {
-    const messages = type === 'responses' ? body.input : body.messages;
+    const messages = type === 'responses' ? body.input : type === 'gemini' ? body.contents : body.messages;
     if (!Array.isArray(messages)) return false;
     const user = [...messages].reverse().find(m => m.role === 'user');
     if (!user) return false;
@@ -99,16 +107,43 @@ SCRIPT = r"""<script>
       return true;
     };
     if (typeof user.content === 'string') return replace(user.content, value => { user.content = value; });
-    if (!Array.isArray(user.content)) return false;
-    for (let i = user.content.length - 1; i >= 0; i--) {
-      const block = user.content[i];
+    const content = type === 'gemini' ? user.parts : user.content;
+    if (!Array.isArray(content)) return false;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const block = content[i];
       if (block && typeof block.text === 'string' && replace(block.text, value => { block.text = value; })) return true;
     }
     return false;
   }
 
   function withoutSubagent(tools) {
-    return (tools || []).filter(t => t.name !== SUBAGENT_TOOL.name && t.function?.name !== SUBAGENT_TOOL.name);
+    return (tools || []).flatMap(t => {
+      if (Array.isArray(t.functionDeclarations)) {
+        const functionDeclarations = t.functionDeclarations.filter(f => f.name !== SUBAGENT_TOOL.name);
+        return functionDeclarations.length ? [{ ...t, functionDeclarations }] : [];
+      }
+      return t.name !== SUBAGENT_TOOL.name && t.function?.name !== SUBAGENT_TOOL.name ? [t] : [];
+    });
+  }
+
+  function modelCalls(d, type) {
+    if (type === 'anthropic') return (d.content || []).filter(c => c.type === 'tool_use').map(c => [c.id, c.name, c.input]);
+    if (type === 'responses') return (d.output || []).filter(i => i.type === 'function_call').map(i => [i.call_id, i.name, i.arguments]);
+    if (type === 'gemini') return (d.candidates?.[0]?.content?.parts || []).filter(p => p.functionCall)
+      .map(p => [p.functionCall.id || 'gimbal-generated-' + Math.random().toString(36).slice(2),
+        p.functionCall.name, p.functionCall.args || {}]);
+    return (d.choices?.[0]?.message?.tool_calls || []).map(c => [c.id, c.function.name, c.function.arguments]);
+  }
+
+  function modelContent(d, type) {
+    if (type === 'gemini') return d.candidates?.[0]?.content || { role: 'model', parts: [] };
+    return d.choices?.[0]?.message;
+  }
+
+  function modelTruncated(d, type) {
+    return d.stop_reason === 'max_tokens' || d.status === 'incomplete'
+      || (type === 'chat' && d.choices?.[0]?.finish_reason === 'length')
+      || (type === 'gemini' && d.candidates?.[0]?.finishReason === 'MAX_TOKENS');
   }
 
   async function runSubagent(options, args) {
@@ -129,6 +164,8 @@ SCRIPT = r"""<script>
       child.store = false;
       delete child.previous_response_id;
       child.input = [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }];
+    } else if (options.type === 'gemini') {
+      child.contents = [{ role: 'user', parts: [{ text: prompt }] }];
     } else {
       child.messages = child.messages.filter(m => m.role === 'system');
       child.messages.push({ role: 'user', content: prompt });
@@ -141,22 +178,25 @@ SCRIPT = r"""<script>
         throw new Error('Stopped: the chat or connection changed.');
       }
       if (d.error) throw new Error(d.error.message);
-      addUsage(options.usage, d.usage);
-      const m = d.choices?.[0]?.message;
-      const calls = options.type === 'anthropic' ? (d.content || []).filter(c => c.type === 'tool_use').map(c => [c.id, c.name, c.input])
-        : options.type === 'responses' ? (d.output || []).filter(i => i.type === 'function_call').map(i => [i.call_id, i.name, i.arguments])
-        : (m?.tool_calls || []).map(c => [c.id, c.function.name, c.function.arguments]);
+      addUsage(options.usage, options.type === 'gemini' ? {
+        prompt_tokens: d.usageMetadata?.promptTokenCount,
+        completion_tokens: d.usageMetadata?.candidatesTokenCount,
+      } : d.usage);
+      const m = modelContent(d, options.type);
+      const calls = modelCalls(d, options.type);
       if (!calls.length) {
-        if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || options.type === 'chat' && options.isTruncated(d)) {
+        if (modelTruncated(d, options.type) || options.type === 'chat' && options.isTruncated(d)) {
           throw new Error('Subagent reply was cut off. Raise Max tokens.');
         }
         return options.type === 'anthropic'
           ? (d.content || []).filter(c => c.type === 'text').map(c => c.text).join('') || '(no text response)'
           : options.type === 'responses'
             ? (d.output || []).filter(i => i.type === 'message').flatMap(i => i.content || []).map(c => c.text || '').join('') || '(no text response)'
+            : options.type === 'gemini'
+              ? (m?.parts || []).map(p => p.text || '').join('') || '(no text response)'
             : m?.content || '(no text response)';
       }
-      if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || options.type === 'chat' && options.isTruncated(d)) {
+      if (modelTruncated(d, options.type) || options.type === 'chat' && options.isTruncated(d)) {
         throw new Error('Subagent reply was cut off mid-command. Raise Max tokens.');
       }
       const results = [];
@@ -176,6 +216,13 @@ SCRIPT = r"""<script>
           { role: 'user', content: results.map(r => ({ type: 'tool_result', tool_use_id: r.id, content: r.out, is_error: !!r.bad })) });
       } else if (options.type === 'responses') {
         child.input.push(...d.output, ...results.map(r => ({ type: 'function_call_output', call_id: r.id, output: r.out })));
+      } else if (options.type === 'gemini') {
+        child.contents.push(m, { role: 'user', parts: results.map(r => ({
+          functionResponse: {
+            ...(r.id.startsWith('gimbal-generated-') ? {} : { id: r.id }),
+            name: calls.find(c => c[0] === r.id)?.[1], response: { result: r.out },
+          },
+        })) });
       } else {
         child.messages.push({ role: 'assistant', content: m.content ?? null, tool_calls: m.tool_calls },
           ...results.map(r => ({ role: 'tool', tool_call_id: r.id, content: r.out })));
@@ -196,33 +243,45 @@ SCRIPT = r"""<script>
     if (skillPrompt) {
       if (type === 'anthropic') body.system = body.system ? body.system + '\n\n' + skillPrompt : skillPrompt;
       else if (type === 'responses') body.instructions = body.instructions ? body.instructions + '\n\n' + skillPrompt : skillPrompt;
-      else body.messages.unshift({ role: 'system', content: skillPrompt });
+      else if (type === 'gemini') {
+        body.systemInstruction ||= { parts: [] };
+        body.systemInstruction.parts ||= [];
+        body.systemInstruction.parts.push({ text: skillPrompt });
+      } else body.messages.unshift({ role: 'system', content: skillPrompt });
     }
     if (allowSubagent) appendInstructions(body, type, SUBAGENT_INSTRUCTION);
     const toolDefs = TOOLS.concat(allowSubagent ? [SUBAGENT_TOOL] : []);
     const defs = toolDefs.map(t => type === 'anthropic' ? { name: t.name, description: t.description, input_schema: t.schema }
       : type === 'responses' ? { type: 'function', name: t.name, description: t.description, parameters: t.schema }
+      : type === 'gemini' ? { name: t.name, description: t.description, parameters: t.schema }
       : { type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } });
-    body.tools = [...(body.tools || []), ...defs];
+    if (type === 'gemini') {
+      body.tools = [...(body.tools || []), { functionDeclarations: defs }];
+    } else body.tools = [...(body.tools || []), ...defs];
     let used = false;
     const maxSteps = __MAX_STEPS__;
     for (let step = 0; maxSteps === null || step < maxSteps; step++) {
       const d = await plain(path, body);
       if (chat !== messages || origin !== originId()) throw new Error('Stopped: the chat or connection changed.');
       if (d.error) throw new Error(d.error.message);
-      addUsage(usage, d.usage);
-      const m = d.choices?.[0]?.message;
-      const calls = type === 'anthropic' ? d.content.filter(c => c.type === 'tool_use').map(c => [c.id, c.name, c.input])
-        : type === 'responses' ? d.output.filter(i => i.type === 'function_call').map(i => [i.call_id, i.name, i.arguments])
-        : (m?.tool_calls || []).map(c => [c.id, c.function.name, c.function.arguments]);
-      if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || d.choices?.[0]?.finish_reason === 'length') {
+      addUsage(usage, type === 'gemini' ? {
+        prompt_tokens: d.usageMetadata?.promptTokenCount,
+        completion_tokens: d.usageMetadata?.candidatesTokenCount,
+      } : d.usage);
+      const m = modelContent(d, type);
+      const calls = modelCalls(d, type);
+      if (modelTruncated(d, type)) {
         if (calls.length) throw new Error('Reply was cut off mid-command. Raise Max tokens.');
       }
       if (!calls.length) {
         // The tool steps aren't kept in history, so don't replay reasoning that depends on them.
         if (used && d.content) d.content = d.content.filter(c => !c.type.includes('thinking'));
         if (used && d.output) d.output = d.output.filter(i => i.type === 'message').map(i => ({ type: 'message', role: 'assistant', content: i.content }));
-        d.usage = usage;
+        if (type === 'gemini') d.usageMetadata = {
+          ...d.usageMetadata, promptTokenCount: usage.prompt_tokens || 0,
+          candidatesTokenCount: usage.completion_tokens || 0,
+        };
+        else d.usage = usage;
         return d;
       }
       used = true;
@@ -247,6 +306,13 @@ SCRIPT = r"""<script>
         const outs = results.map(r => ({ type: 'function_call_output', call_id: r.id, output: r.out }));
         if (body.store) { body.previous_response_id = d.id; body.input = outs; }
         else body.input.push(...d.output, ...outs);
+      } else if (type === 'gemini') {
+        body.contents.push(m, { role: 'user', parts: results.map(r => ({
+          functionResponse: {
+            ...(r.id.startsWith('gimbal-generated-') ? {} : { id: r.id }),
+            name: calls.find(c => c[0] === r.id)?.[1], response: { result: r.out },
+          },
+        })) });
       } else {
         body.messages.push({ role: 'assistant', content: m.content ?? null, tool_calls: m.tool_calls },
           ...results.map(r => ({ role: 'tool', tool_call_id: r.id, content: r.out })));
