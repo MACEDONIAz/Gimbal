@@ -69,10 +69,7 @@ class MCPServer:
                 "title": "Gimbal",
                 "version": "1.0",
             },
-            "instructions": (
-                "Gimbal workspace tools can inspect and modify files inside "
-                "the configured workspace."
-            ),
+            "instructions": harness.get_system_prompt(harness.ROOT),
         }
 
     def tools_list(self, params):
