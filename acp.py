@@ -216,13 +216,14 @@ class ACPServer:
             self.respond(request_id, {"stopReason": "cancelled"})
             return
 
-        allow_subagent, text = harness.parse_subagent_prompt(text)
-        if not text:
-            raise ACPError(-32602, "/subagent must be followed by a task")
         try:
-            skill_selector, text = harness.parse_skill_prompt(text)
+            options, text = harness.parse_prompt_commands(text)
         except ValueError as exc:
             raise ACPError(-32602, str(exc)) from exc
+        if not text:
+            raise ACPError(-32602, "A prompt command must be followed by a task")
+        allow_subagent = options["allow_subagent"]
+        skill_selector = options["skill_selector"]
 
         harness.ROOT = Path(session["cwd"]).resolve()
         session["cancelled"] = False
@@ -245,7 +246,7 @@ class ACPServer:
         harness.approve = approval
         stop_reason = "end_turn"
         try:
-            for _ in harness.step_range():
+            for _ in harness.step_range(options["unlimited"]):
                 if session["cancelled"]:
                     stop_reason = "cancelled"
                     break
@@ -282,7 +283,8 @@ class ACPServer:
                     })
                     try:
                         out = harness.run_tool(
-                            name, args, allow_subagent=allow_subagent, skill_selector=skill_selector
+                            name, args, allow_subagent=allow_subagent, skill_selector=skill_selector,
+                            unlimited=options["unlimited"],
                         )
                         bad = False
                         status = "completed"
@@ -304,7 +306,7 @@ class ACPServer:
                     break
                 harness.add_results(session["history"], results)
             else:
-                if harness.MAX_STEPS is not None:
+                if not options["unlimited"] and harness.MAX_STEPS is not None:
                     message = f"Reached the {harness.MAX_STEPS}-step limit."
                     self.session_update(session_id, {
                         "sessionUpdate": "agent_message_chunk",

@@ -1,4 +1,5 @@
 import argparse
+import itertools
 from io import BytesIO
 import tempfile
 import unittest
@@ -52,6 +53,41 @@ class WorkspaceSkillTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Use /skill"):
             harness.parse_skill_prompt("/skill")
+
+    def test_composable_prompt_commands_apply_before_task(self):
+        options, task = harness.parse_prompt_commands(
+            "/skill testing /subagent /unlimited Make a test plan"
+        )
+
+        self.assertEqual(options, {
+            "skill_selector": "testing",
+            "allow_subagent": True,
+            "unlimited": True,
+        })
+        self.assertEqual(task, "Make a test plan")
+
+    def test_composable_prompt_commands_can_be_ordered_and_leave_task_slashes_alone(self):
+        options, task = harness.parse_prompt_commands(
+            "/unlimited /subagent /skill files inspect /src"
+        )
+
+        self.assertEqual(options, {
+            "skill_selector": "files",
+            "allow_subagent": True,
+            "unlimited": True,
+        })
+        self.assertEqual(task, "inspect /src")
+
+    def test_composable_prompt_commands_validate_skill_and_task(self):
+        with self.assertRaisesRegex(ValueError, "Use /skill"):
+            harness.parse_prompt_commands("/skill testing")
+        with self.assertRaisesRegex(ValueError, "followed by a task"):
+            harness.parse_prompt_commands("/subagent /unlimited")
+
+    def test_unlimited_step_range_ignores_configured_limit(self):
+        with patch.object(harness, "MAX_STEPS", 1):
+            self.assertIsNone(harness.step_limit_error(unlimited=True))
+            self.assertEqual(list(itertools.islice(harness.step_range(unlimited=True), 3)), [0, 1, 2])
 
     def test_call_model_does_not_include_workspace_skills_implicitly(self):
         (self.root / "SKILL.md").write_text("Always run tests.", encoding="utf-8")

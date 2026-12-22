@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gimbal Harness: a local coding agent for Windows, Linux and Android (Termux)."""
-import argparse, difflib, json, os, secrets, shutil, subprocess, threading, urllib.error, urllib.parse, urllib.request, webbrowser
+import argparse, difflib, json, os, re, secrets, shutil, subprocess, threading, urllib.error, urllib.parse, urllib.request, webbrowser
 import itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,11 +17,13 @@ SKILL_LIMIT = 400_000
 SKILL_FILE_LIMIT = 50
 MAX_STEPS = 25
 
-def step_range():
-    return range(MAX_STEPS) if MAX_STEPS is not None else itertools.count()
+def step_range(unlimited=False):
+    max_steps = None if unlimited else MAX_STEPS
+    return range(max_steps) if max_steps is not None else itertools.count()
 
-def step_limit_error():
-    return RuntimeError(f"Reached the {MAX_STEPS}-step limit.") if MAX_STEPS is not None else None
+def step_limit_error(unlimited=False):
+    max_steps = None if unlimited else MAX_STEPS
+    return RuntimeError(f"Reached the {max_steps}-step limit.") if max_steps is not None else None
 
 def find_skill_files(root=None):
     """Find workspace skill.md or SKILL.md files, nearest to the root first."""
@@ -106,6 +108,39 @@ def parse_skill_prompt(text):
     if len(parts) != 2 or not parts[1].strip():
         raise ValueError("Use /skill <number-or-name> <task>. Run /skills to list available skills.")
     return parts[0], parts[1].strip()
+
+def parse_prompt_commands(text):
+    """Parse composable prompt directives at the start of a request."""
+    options = {"skill_selector": None, "allow_subagent": False, "unlimited": False}
+    if not isinstance(text, str):
+        return options, text
+
+    remaining = text.lstrip()
+    found = False
+    while True:
+        match = re.match(r"/(skill|subagent|unlimited)(?=\s|$)", remaining)
+        if not match:
+            break
+        command = match.group(1)
+        remaining = remaining[match.end():].lstrip()
+        found = True
+        if command == "skill":
+            match = re.match(r"(\S+)\s+([\s\S]+)", remaining)
+            if not match or not match.group(2).strip():
+                raise ValueError("Use /skill <number-or-name> <task>. Run /skills to list available skills.")
+            if options["skill_selector"] is not None:
+                raise ValueError("Only one /skill may be selected per request.")
+            options["skill_selector"] = match.group(1)
+            remaining = match.group(2).lstrip()
+        elif command == "subagent":
+            options["allow_subagent"] = True
+        else:
+            options["unlimited"] = True
+
+    task = remaining.strip() if found else text
+    if found and not task:
+        raise ValueError("A prompt command must be followed by a task.")
+    return options, task
 
 def get_system_prompt(root=None, skill_selector=None):
     prompt = SYSTEM
@@ -273,11 +308,11 @@ def run_command(command, timeout=30):
         out = out[:400_000] + "\n... (output truncated)"
     return out or "(no output)"
 
-def run_tool(name, a, allow_subagent=False, skill_selector=None):
+def run_tool(name, a, allow_subagent=False, skill_selector=None, unlimited=False):
     if name == "subagent":
         if not allow_subagent:
             raise ValueError("subagent delegation is only available for /subagent prompts")
-        return run_subagent(a, skill_selector=skill_selector)
+        return run_subagent(a, skill_selector=skill_selector, unlimited=unlimited)
     if name == "list_files":
         items = sorted(safe(a["path"]).iterdir())
         return "\n".join(x.name + ("/" if x.is_dir() else "") for x in items[:500]) or "(empty)"
@@ -432,8 +467,8 @@ def call_model(hist, allow_subagent=False, system_prompt=None):
     hist.append({k: m[k] for k in ("role", "content", "tool_calls") if m.get(k) is not None})
     return m.get("content") or "", [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in m.get("tool_calls") or []]
 
-def run_subagent(args, skill_selector=None):
-    """Run a bounded child agent in an isolated conversation using workspace tools."""
+def run_subagent(args, skill_selector=None, unlimited=False):
+    """Run a child agent in an isolated conversation using workspace tools."""
     if not isinstance(args, dict):
         raise ValueError("subagent arguments must be an object")
     task = args.get("task")
@@ -463,7 +498,7 @@ def run_subagent(args, skill_selector=None):
         "Do not claim a change unless it was successfully made."
     )
     replies = []
-    for _ in step_range():
+    for _ in step_range(unlimited):
         reply, calls = call_model(child_history, system_prompt=child_system)
         if reply:
             replies.append(reply)
@@ -521,21 +556,22 @@ def approve(path, diff):
     return S["ok"]
 
 def turn(text):
-    allow_subagent, text = parse_subagent_prompt(text)
-    if not text:
-        emit("error", "A /subagent prompt must include a task.")
-        S.update(busy=False, pending=None)
-        return
     try:
-        skill_selector, text = parse_skill_prompt(text)
+        options, text = parse_prompt_commands(text)
     except ValueError as e:
         emit("error", str(e))
         S.update(busy=False, pending=None)
         return
+    if not text:
+        emit("error", "A prompt command must be followed by a task.")
+        S.update(busy=False, pending=None)
+        return
+    allow_subagent = options["allow_subagent"]
+    skill_selector = options["skill_selector"]
     start = len(history)
     history.append(user_msg(text))
     try:
-        for _ in step_range():
+        for _ in step_range(options["unlimited"]):
             reply, calls = call_model(
                 history, allow_subagent=allow_subagent,
                 system_prompt=get_system_prompt(ROOT, skill_selector),
@@ -549,14 +585,15 @@ def turn(text):
                     if isinstance(args, str): args = json.loads(args)
                     emit("tool", f"{name} {args.get('path') or args.get('query', '')}")
                     results.append((cid, name, run_tool(
-                        name, args, allow_subagent=allow_subagent, skill_selector=skill_selector
+                        name, args, allow_subagent=allow_subagent, skill_selector=skill_selector,
+                        unlimited=options["unlimited"],
                     ), False))
                 except Exception as e:
                     check_stop()
                     results.append((cid, name, f"Error: {e}", True))
                     emit("error", f"{name}: {e}")
             add_results(history, results)
-        error = step_limit_error()
+        error = step_limit_error(options["unlimited"])
         if error: raise error
     except Exception as e:
         del history[start:]   # keep history valid for the next request

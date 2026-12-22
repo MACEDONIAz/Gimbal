@@ -477,19 +477,21 @@ def preview(out):
     return dim(f"   ⎿ {first}" + (f"  (+{n - 1} lines)" if n > 1 else ""))
 
 def run_turn(text):
-    allow_subagent, text = harness.parse_subagent_prompt(text)
-    if not text:
-        print(red("  A /subagent prompt must include a task."))
-        return
     try:
-        skill_selector, text = harness.parse_skill_prompt(text)
+        options, text = harness.parse_prompt_commands(text)
     except ValueError as e:
         print(red(f"  {e}"))
         return
+    if not text:
+        print(red("  A prompt command must be followed by a task."))
+        return
+    allow_subagent = options["allow_subagent"]
+    skill_selector = options["skill_selector"]
+    max_steps = None if options["unlimited"] else MAX_STEPS
     start = len(history)
     history.append(harness.user_msg(text))
     try:
-        for _ in (range(MAX_STEPS) if MAX_STEPS is not None else itertools.count()):
+        for _ in (range(max_steps) if max_steps is not None else itertools.count()):
             spinner.start()
             try: reply, calls = harness.call_model(
                 history, allow_subagent=allow_subagent,
@@ -505,14 +507,15 @@ def run_turn(text):
                     if isinstance(args, str): args = json.loads(args)
                     print(cyan("● ") + tool_label(name, args))
                     out = harness.run_tool(
-                        name, args, allow_subagent=allow_subagent, skill_selector=skill_selector
+                        name, args, allow_subagent=allow_subagent, skill_selector=skill_selector,
+                        unlimited=options["unlimited"],
                     )
                     results.append((cid, name, out, False)); print(preview(out))
                 except Exception as e:
                     results.append((cid, name, f"Error: {e}", True)); print(red(f"   ⎿ Error: {e}"))
             harness.add_results(history, results)
-        if MAX_STEPS is not None:
-            raise RuntimeError(f"Reached the {MAX_STEPS}-step limit.")
+        if max_steps is not None:
+            raise RuntimeError(f"Reached the {max_steps}-step limit.")
     except KeyboardInterrupt:
         spinner.stop(); del history[start:]
         print(yellow("\n  Interrupted. Changes already approved stay on disk. This turn was forgotten.\n"))
@@ -610,8 +613,9 @@ def run_cli(cfg):
             continue
         if prepared != text:
             run_turn(prepared); continue
-        if (not text.startswith("/") or harness.parse_subagent_prompt(text)[0]
-                or text == "/skill" or text.startswith("/skill ")):
+        if (not text.startswith("/") or text == "/skill" or text.startswith("/skill ")
+                or text == "/subagent" or text.startswith("/subagent ")
+                or text.startswith("/unlimited ")):
             run_turn(text); continue
         cmd, _, rest = text[1:].partition(" ")
         rest = rest.strip()
