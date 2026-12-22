@@ -219,6 +219,10 @@ class ACPServer:
         allow_subagent, text = harness.parse_subagent_prompt(text)
         if not text:
             raise ACPError(-32602, "/subagent must be followed by a task")
+        try:
+            skill_selector, text = harness.parse_skill_prompt(text)
+        except ValueError as exc:
+            raise ACPError(-32602, str(exc)) from exc
 
         harness.ROOT = Path(session["cwd"]).resolve()
         session["cancelled"] = False
@@ -245,7 +249,10 @@ class ACPServer:
                 if session["cancelled"]:
                     stop_reason = "cancelled"
                     break
-                reply, calls = harness.call_model(session["history"], allow_subagent=allow_subagent)
+                reply, calls = harness.call_model(
+                    session["history"], allow_subagent=allow_subagent,
+                    system_prompt=harness.get_system_prompt(harness.ROOT, skill_selector),
+                )
                 if session["cancelled"]:
                     stop_reason = "cancelled"
                     break
@@ -274,7 +281,9 @@ class ACPServer:
                         "locations": locations,
                     })
                     try:
-                        out = harness.run_tool(name, args, allow_subagent=allow_subagent)
+                        out = harness.run_tool(
+                            name, args, allow_subagent=allow_subagent, skill_selector=skill_selector
+                        )
                         bad = False
                         status = "completed"
                     except Exception as exc:

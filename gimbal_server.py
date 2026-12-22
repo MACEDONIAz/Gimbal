@@ -3,6 +3,7 @@
 import argparse, hashlib, json, os, secrets, threading, webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import urllib.parse
 import harness
 
 HERE = Path(__file__).resolve().parent
@@ -231,23 +232,42 @@ SCRIPT = r"""<script>
     throw new Error(`Subagent reached the ${maxSteps}-step limit.`);
   }
 
+  function parseSkillCommand(body, type) {
+    const list = type === 'responses' ? body.input : type === 'gemini' ? body.contents : body.messages;
+    const user = [...(list || [])].reverse().find(m => m.role === 'user');
+    if (!user) return null;
+    const blocks = type === 'gemini' ? user.parts : user.content;
+    let target = null;
+    if (typeof blocks === 'string') target = { value: blocks, set: value => { user.content = value; } };
+    else if (Array.isArray(blocks)) {
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        if (typeof blocks[i]?.text === 'string') {
+          target = { value: blocks[i].text, set: value => { blocks[i].text = value; } };
+          break;
+        }
+      }
+    }
+    if (!target || !/^\/skill(?:\s|$)/.test(target.value)) return null;
+    const match = /^\/skill\s+(\S+)\s+([\s\S]*?)\s*$/.exec(target.value);
+    if (!match || !match[2].trim()) {
+      throw new Error('Use /skill <number-or-name> <task>. Run /skills to list available skills.');
+    }
+    target.set(match[2].trim());
+    return { selector: match[1] };
+  }
+
   request = async function (path, body) {
     if (!sending || !body) return plain(path, body);
     const type = apiType, origin = originId(), chat = messages, usage = {};
     const allowSubagent = enableSubagent(body, type);
-    let skillPrompt = '';
-    try {
-      const skillResponse = await fetch('/skills', { headers: { 'X-Token': token } });
-      if (skillResponse.ok) skillPrompt = (await skillResponse.json()).prompt || '';
-    } catch (_) {}
-    if (skillPrompt) {
-      if (type === 'anthropic') body.system = body.system ? body.system + '\n\n' + skillPrompt : skillPrompt;
-      else if (type === 'responses') body.instructions = body.instructions ? body.instructions + '\n\n' + skillPrompt : skillPrompt;
-      else if (type === 'gemini') {
-        body.systemInstruction ||= { parts: [] };
-        body.systemInstruction.parts ||= [];
-        body.systemInstruction.parts.push({ text: skillPrompt });
-      } else body.messages.unshift({ role: 'system', content: skillPrompt });
+    const skillCommand = parseSkillCommand(body, type);
+    if (skillCommand) {
+      parseSkillCommand({ messages }, 'anthropic');
+      const response = await fetch('/skills/' + encodeURIComponent(skillCommand.selector),
+        { headers: { 'X-Token': token } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Skill request failed: HTTP ${response.status}`);
+      appendInstructions(body, type, '## Selected Workspace Skill\n' + result.prompt);
     }
     if (allowSubagent) appendInstructions(body, type, SUBAGENT_INSTRUCTION);
     const toolDefs = TOOLS.concat(allowSubagent ? [SUBAGENT_TOOL] : []);
@@ -281,6 +301,7 @@ SCRIPT = r"""<script>
           ...d.usageMetadata, promptTokenCount: usage.prompt_tokens || 0,
           candidatesTokenCount: usage.completion_tokens || 0,
         };
+
         else d.usage = usage;
         return d;
       }
@@ -334,7 +355,14 @@ class Handler(harness.Handler):
                 return self.reply(500, {"error": f"{CHATS.name}: {e}"})
         if self.path == "/skills":
             if not self.allowed(): return self.reply(403, {"error": "forbidden"})
-            return self.reply(200, {"prompt": harness.get_system_prompt(harness.ROOT)})
+            return self.reply(200, {"skills": harness.list_skills(harness.ROOT)})
+        if self.path.startswith("/skills/"):
+            if not self.allowed(): return self.reply(403, {"error": "forbidden"})
+            selector = urllib.parse.unquote(self.path[len("/skills/"):])
+            try:
+                return self.reply(200, {"prompt": harness.load_skill(selector, harness.ROOT)})
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
         if self.path != "/": return self.reply(404, {"error": "not found"})
         script = SCRIPT.replace("__TOOLS__", json.dumps(harness.TOOLS))
         script = script.replace("__SUBAGENT_TOOL__", json.dumps(harness.SUBAGENT_TOOL))

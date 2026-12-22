@@ -30,18 +30,30 @@ class WorkspaceSkillTests(unittest.TestCase):
             ["SKILL.md", "skills/python/skill.md"],
         )
 
-    def test_load_skills_formats_relative_paths_and_content(self):
+    def test_lists_and_loads_only_the_selected_skill(self):
         skill = self.root / "skills" / "testing"
         skill.mkdir(parents=True)
         (skill / "skill.md").write_text("# Testing\nUse focused tests.", encoding="utf-8")
+        (self.root / "SKILL.md").write_text("Do not load me implicitly.", encoding="utf-8")
 
-        prompt = harness.load_skills(self.root)
+        listed = harness.list_skills(self.root)
+        selected = harness.load_skill("testing", self.root)
 
-        self.assertIn("## Workspace Skills", prompt)
-        self.assertIn("Skill: skills/testing/skill.md", prompt)
-        self.assertIn("# Testing\nUse focused tests.", prompt)
+        self.assertEqual(listed[0], {"id": "1", "path": "SKILL.md", "name": "SKILL.md"})
+        self.assertIn("Skill: skills/testing/skill.md", selected)
+        self.assertIn("# Testing\nUse focused tests.", selected)
+        self.assertNotIn("Do not load me implicitly.", selected)
 
-    def test_call_model_anthropic_includes_skills_in_system_prompt(self):
+    def test_parse_skill_prompt_requires_selection_and_task(self):
+        self.assertEqual(harness.parse_skill_prompt("/skill 2 Add tests"), ("2", "Add tests"))
+        self.assertEqual(
+            harness.parse_skill_prompt("Please /skill 2 Add tests"),
+            (None, "Please /skill 2 Add tests"),
+        )
+        with self.assertRaisesRegex(ValueError, "Use /skill"):
+            harness.parse_skill_prompt("/skill")
+
+    def test_call_model_does_not_include_workspace_skills_implicitly(self):
         (self.root / "SKILL.md").write_text("Always run tests.", encoding="utf-8")
         harness.ROOT = self.root
         harness.ARGS = argparse.Namespace(api="anthropic", model="test-model", max_tokens=100)
@@ -56,8 +68,26 @@ class WorkspaceSkillTests(unittest.TestCase):
         body = post.call_args.args[0]
         self.assertEqual(text, "ok")
         self.assertEqual(calls, [])
-        self.assertIn("Always run tests.", body["system"])
+        self.assertNotIn("Always run tests.", body["system"])
         self.assertNotIn("subagent", [tool["name"] for tool in body["tools"]])
+
+    def test_call_model_includes_explicitly_selected_skill(self):
+        (self.root / "skills" / "testing").mkdir(parents=True)
+        (self.root / "skills" / "testing" / "SKILL.md").write_text("Use focused tests.", encoding="utf-8")
+        harness.ROOT = self.root
+        harness.ARGS = argparse.Namespace(api="anthropic", model="test-model", max_tokens=100)
+        harness.BASE = harness.APIS["anthropic"][0]
+        harness.KEY = ""
+
+        with patch.object(
+            harness, "post",
+            return_value={"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"},
+        ) as post:
+            harness.call_model(
+                [], system_prompt=harness.get_system_prompt(self.root, "testing")
+            )
+
+        self.assertIn("Use focused tests.", post.call_args.args[0]["system"])
 
     def test_subagent_prefix_is_only_recognized_at_prompt_start(self):
         self.assertEqual(harness.parse_subagent_prompt("/subagent inspect this"), (True, "inspect this"))
