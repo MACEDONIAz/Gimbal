@@ -84,6 +84,7 @@ to apply one skill to that request only. Directories named `.git`, `node_modules
 - `/skills` — List discovered workspace skills
 - `/skill number task` — Use one skill for this request only
 - `/subagent task` — Let the agent delegate focused, independent work to a subagent
+- `/unlimited [task]` — Toggle the CLI step limit, or remove it for this request when given a task
 - `/auto` — Auto-approve file change prompts
 - `/config` — Show current configuration
 - `/web` — Open the web UI in a browser tab
@@ -93,7 +94,7 @@ to apply one skill to that request only. Directories named `.git`, `node_modules
 
 **Attach files:** Drag one or more files from your file manager into the CLI prompt and press Enter. The terminal pastes their paths; Gimbal includes the UTF-8 text contents with your request. Files must be inside the configured workspace.
 
-Start a prompt with `/subagent ` to let the agent delegate separable investigation or coding tasks. The delegated agent gets an isolated conversation and the same workspace tools and approval rules; it cannot delegate further. This works in the CLI, the server-backed browser UI, and ACP prompts. Skill selection also works in those interfaces.
+Prompt directives can be combined before the task, for example `/skill testing /subagent /unlimited review this change`. Supported directives are `/skill <number-or-name>`, `/subagent`, and `/unlimited`; they work in the CLI, browser UI, and ACP. `/unlimited` removes the step limit for that request only. The delegated agent gets an isolated conversation and the same workspace tools and approval rules; it cannot delegate further.
 
 PDF attachments are parsed into page-labelled text in the browser. In CLI, MCP, and ACP modes, `read_file` and `parse_pdf` extract PDF text when `pypdf`, `PyPDF2`, or `pdftotext` is available.
 

@@ -94,29 +94,6 @@ SCRIPT = r"""<script>
     }
   }
 
-  function enableSubagent(body, type) {
-    const messages = type === 'responses' ? body.input : type === 'gemini' ? body.contents : body.messages;
-    if (!Array.isArray(messages)) return false;
-    const user = [...messages].reverse().find(m => m.role === 'user');
-    if (!user) return false;
-    const prefix = '/subagent';
-    const replace = (value, setter) => {
-      if (typeof value !== 'string' || !(value === prefix || (value.startsWith(prefix) && /\s/.test(value[prefix.length] || '')))) return false;
-      const task = value.slice(prefix.length).trimStart();
-      if (!task) throw new Error('/subagent must be followed by a task.');
-      setter(task);
-      return true;
-    };
-    if (typeof user.content === 'string') return replace(user.content, value => { user.content = value; });
-    const content = type === 'gemini' ? user.parts : user.content;
-    if (!Array.isArray(content)) return false;
-    for (let i = content.length - 1; i >= 0; i--) {
-      const block = content[i];
-      if (block && typeof block.text === 'string' && replace(block.text, value => { block.text = value; })) return true;
-    }
-    return false;
-  }
-
   function withoutSubagent(tools) {
     return (tools || []).flatMap(t => {
       if (Array.isArray(t.functionDeclarations)) {
@@ -232,7 +209,7 @@ SCRIPT = r"""<script>
     throw new Error(`Subagent reached the ${maxSteps}-step limit.`);
   }
 
-  function parseSkillCommand(body, type) {
+  function parsePromptCommands(body, type) {
     const list = type === 'responses' ? body.input : type === 'gemini' ? body.contents : body.messages;
     const user = [...(list || [])].reverse().find(m => m.role === 'user');
     if (!user) return null;
@@ -247,23 +224,45 @@ SCRIPT = r"""<script>
         }
       }
     }
-    if (!target || !/^\/skill(?:\s|$)/.test(target.value)) return null;
-    const match = /^\/skill\s+(\S+)\s+([\s\S]*?)\s*$/.exec(target.value);
-    if (!match || !match[2].trim()) {
-      throw new Error('Use /skill <number-or-name> <task>. Run /skills to list available skills.');
+    if (!target) return null;
+    let remaining = target.value.trimStart();
+    const commands = { selector: null, subagent: false, unlimited: false };
+    let found = false;
+    while (true) {
+      const command = /^\/(skill|subagent|unlimited)(?=\s|$)/.exec(remaining);
+      if (!command) break;
+      found = true;
+      remaining = remaining.slice(command[0].length).trimStart();
+      if (command[1] === 'skill') {
+        const skill = /^(\S+)\s+([\s\S]+)$/.exec(remaining);
+        if (!skill || !skill[2].trim()) {
+          throw new Error('Use /skill <number-or-name> <task>. Run /skills to list available skills.');
+        }
+        if (commands.selector !== null) throw new Error('Only one /skill may be selected per request.');
+        commands.selector = skill[1];
+        remaining = skill[2].trimStart();
+      } else if (command[1] === 'subagent') {
+        commands.subagent = true;
+      } else {
+        commands.unlimited = true;
+      }
     }
-    target.set(match[2].trim());
-    return { selector: match[1] };
+    if (!found) return null;
+    if (!remaining.trim()) throw new Error('A prompt command must be followed by a task.');
+    target.set(remaining.trim());
+    return commands;
   }
 
   request = async function (path, body) {
     if (!sending || !body) return plain(path, body);
     const type = apiType, origin = originId(), chat = messages, usage = {};
-    const allowSubagent = enableSubagent(body, type);
-    const skillCommand = parseSkillCommand(body, type);
-    if (skillCommand) {
-      parseSkillCommand({ messages }, 'anthropic');
-      const response = await fetch('/skills/' + encodeURIComponent(skillCommand.selector),
+    const promptCommands = parsePromptCommands(body, type);
+    if (promptCommands) {
+      parsePromptCommands({ messages }, 'anthropic');
+    }
+    const allowSubagent = !!promptCommands?.subagent;
+    if (promptCommands?.selector) {
+      const response = await fetch('/skills/' + encodeURIComponent(promptCommands.selector),
         { headers: { 'X-Token': token } });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Skill request failed: HTTP ${response.status}`);
@@ -279,7 +278,7 @@ SCRIPT = r"""<script>
       body.tools = [...(body.tools || []), { functionDeclarations: defs }];
     } else body.tools = [...(body.tools || []), ...defs];
     let used = false;
-    const maxSteps = __MAX_STEPS__;
+    const maxSteps = promptCommands?.unlimited ? null : __MAX_STEPS__;
     for (let step = 0; maxSteps === null || step < maxSteps; step++) {
       const d = await plain(path, body);
       if (chat !== messages || origin !== originId()) throw new Error('Stopped: the chat or connection changed.');
