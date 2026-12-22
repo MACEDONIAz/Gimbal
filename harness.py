@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gimbal Harness: a local coding agent for Windows, Linux and Android (Termux)."""
 import argparse, difflib, json, os, secrets, shutil, subprocess, threading, urllib.error, urllib.request, webbrowser
+import itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -13,6 +14,13 @@ SYSTEM = ("You are a coding assistant working inside one workspace folder. Use t
 
 SKILL_LIMIT = 400_000
 SKILL_FILE_LIMIT = 50
+MAX_STEPS = 25
+
+def step_range():
+    return range(MAX_STEPS) if MAX_STEPS is not None else itertools.count()
+
+def step_limit_error():
+    return RuntimeError(f"Reached the {MAX_STEPS}-step limit.") if MAX_STEPS is not None else None
 
 def find_skill_files(root=None):
     """Find workspace skill.md or SKILL.md files, nearest to the root first."""
@@ -344,7 +352,7 @@ def turn(text):
     start = len(history)
     history.append(user_msg(text))
     try:
-        for _ in range(25):
+        for _ in step_range():
             reply, calls = call_model(history)
             check_stop()
             if reply: emit("assistant", reply)
@@ -360,7 +368,8 @@ def turn(text):
                     results.append((cid, f"Error: {e}", True))
                     emit("error", f"{name}: {e}")
             add_results(history, results)
-        raise RuntimeError("Reached the 25-step limit.")
+        error = step_limit_error()
+        if error: raise error
     except Exception as e:
         del history[start:]   # keep history valid for the next request
         emit("error", f"{e} This turn was removed from the model's memory.")
@@ -467,8 +476,16 @@ if __name__ == "__main__":
     ap.add_argument("--base", help="server address, e.g. http://localhost:11434")
     ap.add_argument("--model")
     ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--unlimited", action="store_true", help="remove the 25-step tool-call limit")
+    ap.add_argument("--max-steps", type=int, help="maximum tool-loop steps (0 for unlimited)")
     ap.add_argument("--port", type=int, default=6969)
     ARGS = ap.parse_args()
+    if ARGS.unlimited:
+        MAX_STEPS = None
+    elif ARGS.max_steps is not None:
+        if ARGS.max_steps < 0:
+            ap.error("--max-steps must be 0 or a positive integer")
+        MAX_STEPS = None if ARGS.max_steps == 0 else ARGS.max_steps
     ARGS.model = ARGS.model or ("claude-sonnet-5-5" if ARGS.api == "anthropic" else None)
     if not ARGS.model: ap.error("--model is required for this API")
     ROOT = Path(ARGS.root).expanduser().resolve()

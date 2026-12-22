@@ -77,7 +77,8 @@ SCRIPT = r"""<script>
       : { type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } });
     body.tools = [...(body.tools || []), ...defs];
     let used = false;
-    for (let step = 0; step < 25; step++) {
+    const maxSteps = __MAX_STEPS__;
+    for (let step = 0; maxSteps === null || step < maxSteps; step++) {
       const d = await plain(path, body);
       if (chat !== messages || origin !== originId()) throw new Error('Stopped: the chat or connection changed.');
       if (d.error) throw new Error(d.error.message);
@@ -117,7 +118,7 @@ SCRIPT = r"""<script>
           ...results.map(r => ({ role: 'tool', tool_call_id: r.id, content: r.out })));
       }
     }
-    throw new Error('Reached the 25-step limit.');
+    throw new Error(`Reached the ${maxSteps}-step limit.`);
   };
 })();
 </script>
@@ -136,6 +137,7 @@ class Handler(harness.Handler):
             return self.reply(200, {"prompt": harness.get_system_prompt(harness.ROOT)})
         if self.path != "/": return self.reply(404, {"error": "not found"})
         script = SCRIPT.replace("__TOOLS__", json.dumps(harness.TOOLS))
+        script = script.replace("__MAX_STEPS__", "null" if MAX_STEPS is None else str(MAX_STEPS))
         head, tag, tail = UI.read_text(encoding="utf-8").rpartition("</body>")
         self.reply(200, head + script + tag + tail, "text/html")
 
@@ -178,7 +180,18 @@ if __name__ == "__main__":
     ap.add_argument("--ui", default=str(HERE / "gimbal.html"))
     ap.add_argument("--chats", default=str(HERE / "chats.json"), help="saved chats file")
     ap.add_argument("--port", type=int, default=6969)
+    ap.add_argument("--unlimited", action="store_true", help="remove the 25-step tool-call limit")
+    ap.add_argument("--max-steps", type=int, help="maximum tool-loop steps (0 for unlimited)")
     a = ap.parse_args()
+    if a.unlimited:
+        MAX_STEPS = None
+    elif a.max_steps is not None:
+        if a.max_steps < 0:
+            ap.error("--max-steps must be 0 or a positive integer")
+        MAX_STEPS = None if a.max_steps == 0 else a.max_steps
+    else:
+        MAX_STEPS = 25
+    harness.MAX_STEPS = MAX_STEPS
     harness.ROOT, UI = Path(a.root).expanduser().resolve(), Path(a.ui).expanduser().resolve()
     CHATS = Path(a.chats).expanduser().resolve()
     if not harness.ROOT.is_dir() or not UI.is_file(): ap.error("workspace folder or gimbal.html not found")

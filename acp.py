@@ -237,7 +237,7 @@ class ACPServer:
         harness.approve = approval
         stop_reason = "end_turn"
         try:
-            for _ in range(25):
+            for _ in harness.step_range():
                 if session["cancelled"]:
                     stop_reason = "cancelled"
                     break
@@ -291,7 +291,13 @@ class ACPServer:
                     break
                 harness.add_results(session["history"], results)
             else:
-                stop_reason = "max_tokens"
+                if harness.MAX_STEPS is not None:
+                    message = f"Reached the {harness.MAX_STEPS}-step limit."
+                    self.session_update(session_id, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Error: " + message},
+                    })
+                    stop_reason = "max_tokens"
         except Exception as exc:
             self.session_update(session_id, {
                 "sessionUpdate": "agent_message_chunk",
