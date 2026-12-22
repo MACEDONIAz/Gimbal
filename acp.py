@@ -281,7 +281,7 @@ class ACPServer:
                         out = "Error: " + str(exc)
                         bad = True
                         status = "failed"
-                    results.append((call_id, out, bad))
+                    results.append((call_id, name, out, bad))
                     self.session_update(session_id, {
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": tool_call_id,

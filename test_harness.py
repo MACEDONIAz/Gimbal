@@ -1,4 +1,5 @@
 import argparse
+from io import BytesIO
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +101,54 @@ class WorkspaceSkillTests(unittest.TestCase):
                 )
                 self.assertIn("subagent", names)
                 self.assertIn("subagent tool is available", body.get("instructions", body.get("messages", [{}])[0].get("content", "")))
+
+    def test_call_model_gemini_uses_function_declarations_and_response_parts(self):
+        harness.ROOT = self.root
+        harness.ARGS = argparse.Namespace(api="gemini", model="gemini-test", max_tokens=100)
+        harness.BASE = harness.APIS["gemini"][0]
+        harness.KEY = "test-key"
+        response = {"candidates": [{"content": {"role": "model", "parts": [
+            {"text": "Checking."},
+            {"functionCall": {"id": "call-1", "name": "read_file", "args": {"path": "note.txt"}}},
+        ]}}]}
+
+        with patch.object(harness, "post", return_value=response) as post:
+            text, calls = harness.call_model([harness.user_msg("read note.txt")])
+
+        body = post.call_args.args[0]
+        self.assertEqual(body["contents"], [{"role": "user", "parts": [{"text": "read note.txt"}]}])
+        self.assertEqual(body["tools"][0]["functionDeclarations"][0]["name"], "list_files")
+        self.assertEqual((text, calls), ("Checking.", [("call-1", "read_file", {"path": "note.txt"})]))
+
+    def test_gemini_tool_results_are_returned_as_function_responses(self):
+        history = [{"role": "model", "parts": [
+            {"functionCall": {"id": "call-1", "name": "read_file", "args": {"path": "note.txt"}}}
+        ]}]
+        harness.ARGS = argparse.Namespace(api="gemini")
+
+        harness.add_results(history, [("call-1", "read_file", "file contents", False)])
+
+        self.assertEqual(history[-1], {"role": "user", "parts": [
+            {"functionResponse": {
+                "id": "call-1", "name": "read_file", "response": {"result": "file contents"}
+            }}
+        ]})
+
+    def test_gemini_post_uses_model_endpoint_and_api_key_header(self):
+        harness.ARGS = argparse.Namespace(api="gemini", model="models/gemini-test")
+        harness.BASE = harness.APIS["gemini"][0]
+        harness.KEY = "test-key"
+
+        with patch.object(harness.urllib.request, "build_opener") as build_opener:
+            build_opener.return_value.open.return_value = BytesIO(b"{}")
+            harness.post({})
+
+        request = build_opener.return_value.open.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent",
+        )
+        self.assertEqual(request.headers["X-goog-api-key"], "test-key")
 
     def test_subagent_uses_isolated_history_and_cannot_delegate(self):
         (self.root / "note.txt").write_text("subagent fixture", encoding="utf-8")

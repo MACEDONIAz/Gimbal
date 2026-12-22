@@ -16,7 +16,7 @@ MAX_STEPS = 25
 
 DEFAULTS = {
     "default_mode": "cli",        # what Enter picks at the menu: "cli" or "web"
-    "api": "anthropic",           # anthropic | responses | chat
+    "api": "anthropic",           # anthropic | responses | chat | gemini
     "base": "",                   # blank = official endpoint for the chosen API
     "model": "claude-sonnet-5-5",
     "max_tokens": 8192,
@@ -348,17 +348,24 @@ def fetch_models(api, base, key):
     """Asks the server for its model list (GET /v1/models). Raises RuntimeError with a readable reason."""
     root = (base or harness.APIS[api][0]).rstrip("/").removesuffix("/v1")
     if api == "anthropic": headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    elif api == "gemini": headers = {"x-goog-api-key": key} if key else {}
     else: headers = {"Authorization": "Bearer " + key} if key else {}
     opener, ids, after = urllib.request.build_opener(harness.NoRedirect), [], None   # never forward the key on a redirect
     for _ in range(10):   # Anthropic pages its results
-        url = root + "/v1/models" + ("?limit=1000" + (f"&after_id={after}" if after else "") if api == "anthropic" else "")
+        url = (root + "/v1beta/models?pageSize=1000" if api == "gemini" else
+               root + "/v1/models" + ("?limit=1000" + (f"&after_id={after}" if after else "") if api == "anthropic" else ""))
         try:
             with opener.open(urllib.request.Request(url, headers=headers), timeout=15) as r: d = json.load(r)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:150]}")
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise RuntimeError(str(getattr(e, "reason", e)))
-        ids += [m["id"] for m in d.get("data", []) if isinstance(m, dict) and m.get("id")]
+        if api == "gemini":
+            ids += [m["name"].removeprefix("models/") for m in d.get("models", [])
+                    if isinstance(m, dict) and m.get("name") and
+                    "generateContent" in m.get("supportedGenerationMethods", [])]
+        else:
+            ids += [m["id"] for m in d.get("data", []) if isinstance(m, dict) and m.get("id")]
         if api == "anthropic" and d.get("has_more") and d.get("last_id"): after = d["last_id"]
         else: break
     if not ids: raise RuntimeError("the server returned no models")
@@ -392,7 +399,8 @@ def wizard(cfg, first_run):
     print(dim(f"  Saved to {CONFIG}. Press Enter to keep the value in [brackets].\n"))
     new = dict(cfg)
     new["api"] = pick("API format:", [("anthropic", "Anthropic Messages"), ("responses", "OpenAI Responses"),
-                                       ("chat", "Chat Completions (OpenAI-compatible: LM Studio, Ollama, etc.)")], cfg["api"])
+                                       ("chat", "Chat Completions (OpenAI-compatible: LM Studio, Ollama, etc.)"),
+                                       ("gemini", "Google Gemini")], cfg["api"])
     if new["api"] != cfg["api"] and new["model"] == cfg["model"] and new["api"] != "anthropic":
         new["model"] = ""   # the Anthropic default makes no sense for other APIs
     new["base"] = ask(f"Base URL (blank = {harness.APIS[new['api']][0]})", cfg["base"])
@@ -489,9 +497,9 @@ def run_turn(text):
                     if isinstance(args, str): args = json.loads(args)
                     print(cyan("● ") + tool_label(name, args))
                     out = harness.run_tool(name, args, allow_subagent=allow_subagent)
-                    results.append((cid, out, False)); print(preview(out))
+                    results.append((cid, name, out, False)); print(preview(out))
                 except Exception as e:
-                    results.append((cid, f"Error: {e}", True)); print(red(f"   ⎿ Error: {e}"))
+                    results.append((cid, name, f"Error: {e}", True)); print(red(f"   ⎿ Error: {e}"))
             harness.add_results(history, results)
         if MAX_STEPS is not None:
             raise RuntimeError(f"Reached the {MAX_STEPS}-step limit.")
@@ -577,7 +585,7 @@ def run_cli(cfg):
     configure_harness(cfg)
     print(bold("\nGimbal CLI") + dim(f"  {cfg['model']} ({cfg['api']})"))
     print(dim(f"  Workspace: {harness.ROOT}"))
-    if not harness.KEY and cfg["api"] == "anthropic" and not cfg["base"]:
+    if not harness.KEY and cfg["api"] in ("anthropic", "gemini") and not cfg["base"]:
         print(yellow("  No API key found. Run run.bat --setup, or set HARNESS_API_KEY."))
     print(dim("  Type a request, or drop file(s) here and press Enter. Use /help for commands.\n"))
     while True:
