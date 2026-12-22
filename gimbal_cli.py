@@ -461,7 +461,7 @@ def cli_approve(path, diff):
 harness.approve = cli_approve
 
 def tool_label(name, args):
-    return f"{name}({args.get('path') or args.get('query') or args.get('command', '')})"
+    return f"{name}({args.get('path') or args.get('query') or args.get('command') or args.get('task', '')})"
 
 def preview(out):
     n = out.count("\n") + 1 if out else 0
@@ -469,12 +469,16 @@ def preview(out):
     return dim(f"   ⎿ {first}" + (f"  (+{n - 1} lines)" if n > 1 else ""))
 
 def run_turn(text):
+    allow_subagent, text = harness.parse_subagent_prompt(text)
+    if not text:
+        print(red("  A /subagent prompt must include a task."))
+        return
     start = len(history)
     history.append(harness.user_msg(text))
     try:
         for _ in (range(MAX_STEPS) if MAX_STEPS is not None else itertools.count()):
             spinner.start()
-            try: reply, calls = harness.call_model(history)
+            try: reply, calls = harness.call_model(history, allow_subagent=allow_subagent)
             finally: spinner.stop()
             if reply:
                 print("\n" + (render_markdown(reply) if state["markdown"] else reply) + "\n")
@@ -484,7 +488,7 @@ def run_turn(text):
                 try:
                     if isinstance(args, str): args = json.loads(args)
                     print(cyan("● ") + tool_label(name, args))
-                    out = harness.run_tool(name, args)
+                    out = harness.run_tool(name, args, allow_subagent=allow_subagent)
                     results.append((cid, out, False)); print(preview(out))
                 except Exception as e:
                     results.append((cid, f"Error: {e}", True)); print(red(f"   ⎿ Error: {e}"))
@@ -504,6 +508,7 @@ HELP = """  /help            this list
   /model [name]    show or change the model (saved)
   /models          fetch the server's model list and pick one (saved)
   /root [path]     show or change the workspace folder (saved, clears chat)
+  /subagent task   let the agent delegate focused work to isolated subagents
   /auto            toggle auto-approving file changes (this session)
   /unlimited       toggle removal of the step limit
   /limit [count]   show or set the step limit (0 or unlimited removes it)
@@ -585,7 +590,8 @@ def run_cli(cfg):
             continue
         if prepared != text:
             run_turn(prepared); continue
-        if not text.startswith("/"): run_turn(text); continue
+        if not text.startswith("/") or harness.parse_subagent_prompt(text)[0]:
+            run_turn(text); continue
         cmd, _, rest = text[1:].partition(" ")
         rest = rest.strip()
         if cmd in ("exit", "quit", "q"): return

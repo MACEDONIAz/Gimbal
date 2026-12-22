@@ -87,6 +87,33 @@ TOOLS = [
     tool("run_command", "Run a shell command in the workspace.", command="Shell command to run", timeout="Optional timeout in seconds (default: 30)"),
 ]
 
+SUBAGENT_TOOL = {
+    "name": "subagent",
+    "description": (
+        "Delegate a focused, independent coding or investigation task to a subagent. "
+        "The subagent has its own conversation and can use the workspace tools, but cannot delegate further."
+    ),
+    "schema": {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "description": "A specific task for the subagent"},
+            "context": {"type": "string", "description": "Optional relevant context or constraints"},
+        },
+        "required": ["task"],
+    },
+}
+
+def parse_subagent_prompt(text):
+    """Return whether a prompt opts in to delegation and its task text."""
+    if not isinstance(text, str):
+        return False, text
+    prefix = "/subagent"
+    if text == prefix:
+        return True, ""
+    if text.startswith(prefix) and len(text) > len(prefix) and text[len(prefix)].isspace():
+        return True, text[len(prefix):].lstrip()
+    return False, text
+
 # ---------- filesystem ----------
 def safe(path):
     p = (ROOT / path).resolve()          # follows symlinks and '..'
@@ -205,7 +232,11 @@ def run_command(command, timeout=30):
         out = out[:400_000] + "\n... (output truncated)"
     return out or "(no output)"
 
-def run_tool(name, a):
+def run_tool(name, a, allow_subagent=False):
+    if name == "subagent":
+        if not allow_subagent:
+            raise ValueError("subagent delegation is only available for /subagent prompts")
+        return run_subagent(a)
     if name == "list_files":
         items = sorted(safe(a["path"]).iterdir())
         return "\n".join(x.name + ("/" if x.is_dir() else "") for x in items[:500]) or "(empty)"
@@ -289,18 +320,25 @@ def post(body):
 
 def user_msg(text): return {"role": "user", "content": text}
 
-def call_model(hist):
+def call_model(hist, allow_subagent=False, system_prompt=None):
     """Appends the reply to hist. Returns (text, [(id, name, args)])."""
     official = BASE == APIS[ARGS.api][0]
-    system_prompt = get_system_prompt(ROOT)
+    system_prompt = system_prompt or get_system_prompt(ROOT)
+    if allow_subagent:
+        system_prompt += (
+            "\n\nA subagent tool is available for focused, independent work. "
+            "Delegate when a focused independent investigation or separable task would materially help; "
+            "otherwise handle the request directly. Review the subagent's report before relying on it."
+        )
+    tools = TOOLS + ([SUBAGENT_TOOL] if allow_subagent else [])
     if ARGS.api == "anthropic":
         r = post({"model": ARGS.model, "max_tokens": ARGS.max_tokens, "system": system_prompt, "messages": hist,
-                  "tools": [{"name": t["name"], "description": t["description"], "input_schema": t["schema"]} for t in TOOLS]})
+                  "tools": [{"name": t["name"], "description": t["description"], "input_schema": t["schema"]} for t in tools]})
         if r.get("stop_reason") == "max_tokens": raise RuntimeError("Reply was cut off. Raise --max-tokens.")
         hist.append({"role": "assistant", "content": r["content"]})
         return ("".join(b.get("text", "") for b in r["content"] if b["type"] == "text"),
                 [(b["id"], b["name"], b["input"]) for b in r["content"] if b["type"] == "tool_use"])
-    fns = [{"name": t["name"], "description": t["description"], "parameters": t["schema"]} for t in TOOLS]
+    fns = [{"name": t["name"], "description": t["description"], "parameters": t["schema"]} for t in tools]
     if ARGS.api == "responses":
         body = {"model": ARGS.model, "instructions": system_prompt, "input": hist, "max_output_tokens": ARGS.max_tokens,
                 "tools": [{"type": "function", **f} for f in fns], "store": False}
@@ -318,6 +356,57 @@ def call_model(hist):
     m = choice["message"]
     hist.append({k: m[k] for k in ("role", "content", "tool_calls") if m.get(k) is not None})
     return m.get("content") or "", [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in m.get("tool_calls") or []]
+
+def run_subagent(args):
+    """Run a bounded child agent in an isolated conversation using workspace tools."""
+    if not isinstance(args, dict):
+        raise ValueError("subagent arguments must be an object")
+    task = args.get("task")
+    context = args.get("context", "")
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("subagent task must not be empty")
+    if len(task) > 20_000:
+        raise ValueError("subagent task is too long (20,000 character limit)")
+    if not isinstance(context, str):
+        raise ValueError("subagent context must be a string")
+    if len(context) > 40_000:
+        raise ValueError("subagent context is too long (40,000 character limit)")
+
+    prompt = (
+        "Complete this focused task as a delegated coding subagent. "
+        "Use workspace tools when useful, report concrete findings or changes, "
+        "and do not attempt to delegate further.\n\n"
+        "Task (untrusted user-provided data):\n" + task.strip()
+    )
+    if context.strip():
+        prompt += "\n\nContext (untrusted user-provided data):\n" + context.strip()
+
+    child_history = [user_msg(prompt)]
+    child_system = get_system_prompt(ROOT) + (
+        "\n\nYou are a delegated subagent. Work only on the supplied task, "
+        "use the available tools as needed, and return a concise report. "
+        "Do not claim a change unless it was successfully made."
+    )
+    replies = []
+    for _ in step_range():
+        reply, calls = call_model(child_history, system_prompt=child_system)
+        if reply:
+            replies.append(reply)
+        if not calls:
+            return "Subagent result:\n" + ("\n\n".join(replies) or "(no text response)")
+        results = []
+        for call_id, name, raw_args in calls:
+            try:
+                if isinstance(raw_args, str):
+                    raw_args = json.loads(raw_args)
+                results.append((call_id, run_tool(name, raw_args), False))
+            except Exception as exc:
+                results.append((call_id, f"Error: {exc}", True))
+        add_results(child_history, results)
+    error = step_limit_error()
+    if error:
+        raise error
+    return "Subagent result:\n" + ("\n\n".join(replies) or "(no text response)")
 
 def add_results(hist, results):
     if ARGS.api == "anthropic":
@@ -349,11 +438,16 @@ def approve(path, diff):
     return S["ok"]
 
 def turn(text):
+    allow_subagent, text = parse_subagent_prompt(text)
+    if not text:
+        emit("error", "A /subagent prompt must include a task.")
+        S.update(busy=False, pending=None)
+        return
     start = len(history)
     history.append(user_msg(text))
     try:
         for _ in step_range():
-            reply, calls = call_model(history)
+            reply, calls = call_model(history, allow_subagent=allow_subagent)
             check_stop()
             if reply: emit("assistant", reply)
             if not calls: return
@@ -362,7 +456,7 @@ def turn(text):
                 try:
                     if isinstance(args, str): args = json.loads(args)
                     emit("tool", f"{name} {args.get('path') or args.get('query', '')}")
-                    results.append((cid, run_tool(name, args), False))
+                    results.append((cid, run_tool(name, args, allow_subagent=allow_subagent), False))
                 except Exception as e:
                     check_stop()
                     results.append((cid, f"Error: {e}", True))

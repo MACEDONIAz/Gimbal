@@ -80,6 +80,7 @@ ignored. Each skill file is limited to 400 KB.
 - `/model [name]` — Set the active model name
 - `/models` — Fetch and display available models from the server
 - `/root [path]` — Change workspace root for this session
+- `/subagent task` — Let the agent delegate focused, independent work to a subagent
 - `/auto` — Auto-approve file change prompts
 - `/config` — Show current configuration
 - `/web` — Open the web UI in a browser tab
@@ -88,6 +89,8 @@ ignored. Each skill file is limited to 400 KB.
 **File changes** show a coloured diff and prompt `y / n / a(lways)`. Press `Ctrl+C` to interrupt a running turn.
 
 **Attach files:** Drag one or more files from your file manager into the CLI prompt and press Enter. The terminal pastes their paths; Gimbal includes the UTF-8 text contents with your request. Files must be inside the configured workspace.
+
+Start a prompt with `/subagent ` to let the agent delegate separable investigation or coding tasks. The delegated agent gets an isolated conversation and the same workspace tools and approval rules; it cannot delegate further. This works in the CLI, the server-backed browser UI, and ACP prompts.
 
 PDF attachments are parsed into page-labelled text in the browser. In CLI, MCP, and ACP modes, `read_file` and `parse_pdf` extract PDF text when `pypdf`, `PyPDF2`, or `pdftotext` is available.
 

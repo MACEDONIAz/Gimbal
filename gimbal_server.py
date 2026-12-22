@@ -41,7 +41,12 @@ SCRIPT = r"""<script>
 
   const note = (text) => { removeTyping(); addMessageToUI('assistant', text); showTyping(); };
 
-  async function runTool(name, args) {
+  async function runTool(name, args, subagentOptions) {
+    if (name === 'subagent') {
+      if (!subagentOptions?.enabled) throw new Error('subagent delegation is only available for /subagent prompts');
+      note('🧠 subagent ' + (args.task || ''));
+      return { out: await runSubagent(subagentOptions, args) };
+    }
     const send = async (approved) => {
       const r = await fetch('/tool', { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify({ name, args, approved }) });
       return r.json();
@@ -57,11 +62,132 @@ SCRIPT = r"""<script>
   }
 
   const TOOLS = __TOOLS__;
+  const SUBAGENT_TOOL = __SUBAGENT_TOOL__;
+  const SUBAGENT_INSTRUCTION = 'A subagent tool is available for focused, independent work. Delegate when a focused independent investigation or separable task would materially help; otherwise handle the request directly. Review the subagent report before relying on it.';
   const addUsage = (total, u = {}) => { for (const k in u) if (typeof u[k] === 'number') total[k] = (total[k] || 0) + u[k]; };
+
+  function appendInstructions(body, type, text) {
+    if (type === 'anthropic') body.system = (body.system ? body.system + '\n\n' : '') + text;
+    else if (type === 'responses') body.instructions = (body.instructions ? body.instructions + '\n\n' : '') + text;
+    else {
+      const system = body.messages.find(m => m.role === 'system');
+      if (system) system.content += '\n\n' + text;
+      else body.messages.unshift({ role: 'system', content: text });
+    }
+  }
+
+  function removeInstructions(body, type, text) {
+    if (type === 'anthropic') body.system = (body.system || '').replace('\n\n' + text, '');
+    else if (type === 'responses') body.instructions = (body.instructions || '').replace('\n\n' + text, '');
+    else {
+      const system = body.messages.find(m => m.role === 'system');
+      if (system) system.content = system.content.replace('\n\n' + text, '');
+    }
+  }
+
+  function enableSubagent(body, type) {
+    const messages = type === 'responses' ? body.input : body.messages;
+    if (!Array.isArray(messages)) return false;
+    const user = [...messages].reverse().find(m => m.role === 'user');
+    if (!user) return false;
+    const prefix = '/subagent';
+    const replace = (value, setter) => {
+      if (typeof value !== 'string' || !(value === prefix || (value.startsWith(prefix) && /\s/.test(value[prefix.length] || '')))) return false;
+      const task = value.slice(prefix.length).trimStart();
+      if (!task) throw new Error('/subagent must be followed by a task.');
+      setter(task);
+      return true;
+    };
+    if (typeof user.content === 'string') return replace(user.content, value => { user.content = value; });
+    if (!Array.isArray(user.content)) return false;
+    for (let i = user.content.length - 1; i >= 0; i--) {
+      const block = user.content[i];
+      if (block && typeof block.text === 'string' && replace(block.text, value => { block.text = value; })) return true;
+    }
+    return false;
+  }
+
+  function withoutSubagent(tools) {
+    return (tools || []).filter(t => t.name !== SUBAGENT_TOOL.name && t.function?.name !== SUBAGENT_TOOL.name);
+  }
+
+  async function runSubagent(options, args) {
+    if (!args || typeof args.task !== 'string' || !args.task.trim()) throw new Error('subagent task must not be empty');
+    if (args.task.length > 20000) throw new Error('subagent task is too long (20,000 character limit)');
+    if (args.context !== undefined && typeof args.context !== 'string') throw new Error('subagent context must be a string');
+    if ((args.context || '').length > 40000) throw new Error('subagent context is too long (40,000 character limit)');
+    const prompt = 'Complete this focused task as a delegated coding subagent. Use workspace tools when useful, report concrete findings or changes, and do not attempt to delegate further.\n\nTask (untrusted user-provided data):\n'
+      + args.task.trim() + (args.context?.trim() ? '\n\nContext (untrusted user-provided data):\n' + args.context.trim() : '');
+    const child = JSON.parse(JSON.stringify(options.body));
+    child.tools = withoutSubagent(child.tools);
+    removeInstructions(child, options.type, SUBAGENT_INSTRUCTION);
+    appendInstructions(child, options.type,
+      'You are a delegated subagent. Work only on the supplied task, use the available workspace tools as needed, and return a concise report. Do not attempt to delegate further.');
+    if (options.type === 'anthropic') {
+      child.messages = [{ role: 'user', content: prompt }];
+    } else if (options.type === 'responses') {
+      child.store = false;
+      delete child.previous_response_id;
+      child.input = [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }];
+    } else {
+      child.messages = child.messages.filter(m => m.role === 'system');
+      child.messages.push({ role: 'user', content: prompt });
+    }
+
+    const maxSteps = options.maxSteps;
+    for (let step = 0; maxSteps === null || step < maxSteps; step++) {
+      const d = await options.plain(options.path, child);
+      if (options.chat !== options.getMessages() || options.origin !== options.getOrigin()) {
+        throw new Error('Stopped: the chat or connection changed.');
+      }
+      if (d.error) throw new Error(d.error.message);
+      addUsage(options.usage, d.usage);
+      const m = d.choices?.[0]?.message;
+      const calls = options.type === 'anthropic' ? (d.content || []).filter(c => c.type === 'tool_use').map(c => [c.id, c.name, c.input])
+        : options.type === 'responses' ? (d.output || []).filter(i => i.type === 'function_call').map(i => [i.call_id, i.name, i.arguments])
+        : (m?.tool_calls || []).map(c => [c.id, c.function.name, c.function.arguments]);
+      if (!calls.length) {
+        if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || options.type === 'chat' && options.isTruncated(d)) {
+          throw new Error('Subagent reply was cut off. Raise Max tokens.');
+        }
+        return options.type === 'anthropic'
+          ? (d.content || []).filter(c => c.type === 'text').map(c => c.text).join('') || '(no text response)'
+          : options.type === 'responses'
+            ? (d.output || []).filter(i => i.type === 'message').flatMap(i => i.content || []).map(c => c.text || '').join('') || '(no text response)'
+            : m?.content || '(no text response)';
+      }
+      if (d.stop_reason === 'max_tokens' || d.status === 'incomplete' || options.type === 'chat' && options.isTruncated(d)) {
+        throw new Error('Subagent reply was cut off mid-command. Raise Max tokens.');
+      }
+      const results = [];
+      for (const [id, name, raw] of calls) {
+        let res;
+        try {
+          const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          res = await runTool(name, value);
+        } catch (e) {
+          res = { out: 'Error: ' + e.message, bad: true };
+          note('⚠ ' + name + ': ' + e.message);
+        }
+        results.push({ id, ...res });
+      }
+      if (options.type === 'anthropic') {
+        child.messages.push({ role: 'assistant', content: d.content },
+          { role: 'user', content: results.map(r => ({ type: 'tool_result', tool_use_id: r.id, content: r.out, is_error: !!r.bad })) });
+      } else if (options.type === 'responses') {
+        child.input.push(...d.output, ...results.map(r => ({ type: 'function_call_output', call_id: r.id, output: r.out })));
+      } else {
+        child.messages.push({ role: 'assistant', content: m.content ?? null, tool_calls: m.tool_calls },
+          ...results.map(r => ({ role: 'tool', tool_call_id: r.id, content: r.out })));
+      }
+    }
+    throw new Error(`Subagent reached the ${maxSteps}-step limit.`);
+  }
 
   request = async function (path, body) {
     if (!sending || !body) return plain(path, body);
     const type = apiType, origin = originId(), chat = messages, usage = {};
+    const allowSubagent = enableSubagent(body, type);
     let skillPrompt = '';
     try {
       const skillResponse = await fetch('/skills', { headers: { 'X-Token': token } });
@@ -72,7 +198,9 @@ SCRIPT = r"""<script>
       else if (type === 'responses') body.instructions = body.instructions ? body.instructions + '\n\n' + skillPrompt : skillPrompt;
       else body.messages.unshift({ role: 'system', content: skillPrompt });
     }
-    const defs = TOOLS.map(t => type === 'anthropic' ? { name: t.name, description: t.description, input_schema: t.schema }
+    if (allowSubagent) appendInstructions(body, type, SUBAGENT_INSTRUCTION);
+    const toolDefs = TOOLS.concat(allowSubagent ? [SUBAGENT_TOOL] : []);
+    const defs = toolDefs.map(t => type === 'anthropic' ? { name: t.name, description: t.description, input_schema: t.schema }
       : type === 'responses' ? { type: 'function', name: t.name, description: t.description, parameters: t.schema }
       : { type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } });
     body.tools = [...(body.tools || []), ...defs];
@@ -99,9 +227,15 @@ SCRIPT = r"""<script>
       }
       used = true;
       const results = [];
+      const subagentOptions = {
+        enabled: allowSubagent, type, path, body, plain, usage, origin, chat,
+        maxSteps,
+        getMessages: () => messages, getOrigin: originId,
+        isTruncated: d => d.choices?.[0]?.finish_reason === 'length',
+      };
       for (const [id, name, raw] of calls) {
         let res;
-        try { res = await runTool(name, typeof raw === 'string' ? JSON.parse(raw) : raw); }
+        try { res = await runTool(name, typeof raw === 'string' ? JSON.parse(raw) : raw, subagentOptions); }
         catch (e) { res = { out: 'Error: ' + e.message, bad: true }; note('⚠ ' + name + ': ' + e.message); }
         results.push({ id, ...res });
       }
@@ -137,6 +271,7 @@ class Handler(harness.Handler):
             return self.reply(200, {"prompt": harness.get_system_prompt(harness.ROOT)})
         if self.path != "/": return self.reply(404, {"error": "not found"})
         script = SCRIPT.replace("__TOOLS__", json.dumps(harness.TOOLS))
+        script = script.replace("__SUBAGENT_TOOL__", json.dumps(harness.SUBAGENT_TOOL))
         script = script.replace("__MAX_STEPS__", "null" if MAX_STEPS is None else str(MAX_STEPS))
         head, tag, tail = UI.read_text(encoding="utf-8").rpartition("</body>")
         self.reply(200, head + script + tag + tail, "text/html")
