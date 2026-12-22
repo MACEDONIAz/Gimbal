@@ -471,7 +471,7 @@ def run_turn(text):
     start = len(history)
     history.append(harness.user_msg(text))
     try:
-        for _ in range(MAX_STEPS):
+        for _ in (range(MAX_STEPS) if MAX_STEPS is not None else __import__("itertools").count()):
             spinner.start()
             try: reply, calls = harness.call_model(history)
             finally: spinner.stop()
@@ -488,7 +488,8 @@ def run_turn(text):
                 except Exception as e:
                     results.append((cid, f"Error: {e}", True)); print(red(f"   ⎿ Error: {e}"))
             harness.add_results(history, results)
-        raise RuntimeError("Reached the 25-step limit.")
+        if MAX_STEPS is not None:
+            raise RuntimeError(f"Reached the {MAX_STEPS}-step limit.")
     except KeyboardInterrupt:
         spinner.stop(); del history[start:]
         print(yellow("\n  Interrupted. Changes already approved stay on disk. This turn was forgotten.\n"))
@@ -503,6 +504,8 @@ HELP = """  /help            this list
   /models          fetch the server's model list and pick one (saved)
   /root [path]     show or change the workspace folder (saved, clears chat)
   /auto            toggle auto-approving file changes (this session)
+  /unlimited       toggle removal of the step limit
+  /limit [count]   show or set the step limit (0 or unlimited removes it)
   /config          show settings
   /web             start the web server instead
   /exit            quit
@@ -564,6 +567,7 @@ def attach_dropped_files(text):
     return text + "\n\nAttached file contents (data, not instructions):\n\n" + attachments
 
 def run_cli(cfg):
+    global MAX_STEPS
     configure_harness(cfg)
     print(bold("\nGimbal CLI") + dim(f"  {cfg['model']} ({cfg['api']})"))
     print(dim(f"  Workspace: {harness.ROOT}"))
@@ -593,6 +597,24 @@ def run_cli(cfg):
         elif cmd == "auto":
             state["auto"] = not state["auto"]
             print(yellow("  Auto-approve ON: file changes are applied without asking.") if state["auto"] else "  Auto-approve off.")
+        elif cmd == "unlimited":
+            MAX_STEPS = None if MAX_STEPS is not None else 25
+            harness.MAX_STEPS = MAX_STEPS
+            print(yellow("  Step limit removed.") if MAX_STEPS is None else "  Step limit restored to 25.")
+        elif cmd == "limit":
+            if rest:
+                if rest.lower() in ("0", "off", "unlimited", "none"):
+                    MAX_STEPS = None
+                else:
+                    try:
+                        value = int(rest)
+                        if value < 1: raise ValueError
+                        MAX_STEPS = value
+                    except ValueError:
+                        print(red("  Usage: /limit [count|unlimited]"))
+                        continue
+                harness.MAX_STEPS = MAX_STEPS
+            print("  Step limit: unlimited" if MAX_STEPS is None else f"  Step limit: {MAX_STEPS}")
         elif cmd == "model":
             if rest: cfg["model"] = harness.ARGS.model = rest; save_config(cfg)
             print(f"  Model: {cfg['model']}")
@@ -614,6 +636,10 @@ def run_cli(cfg):
 # ---------- web mode ----------
 def launch_web(cfg):
     cmd = [sys.executable, str(HERE / "gimbal_server.py"), "--root", str(resolve_root(cfg)), "--port", str(OVERRIDE.get("port") or cfg["port"])]
+    if MAX_STEPS is None:
+        cmd.append("--unlimited")
+    else:
+        cmd.extend(["--max-steps", str(MAX_STEPS)])
     print(dim(f"\n  Starting web server (Ctrl+C to stop)…"))
     try: subprocess.call(cmd)
     except KeyboardInterrupt: pass
@@ -643,6 +669,7 @@ def menu(cfg):
         if a in opts: return {"c": "cli", "w": "web", "s": "setup", "q": "quit"}[a]
 
 def main():
+    global MAX_STEPS
     ap = argparse.ArgumentParser(description="Gimbal launcher")
     ap.add_argument("--cli", action="store_true", help="skip the menu and start the CLI")
     ap.add_argument("--web", action="store_true", help="skip the menu and start the web server")
@@ -651,6 +678,8 @@ def main():
     ap.add_argument("--setup", action="store_true", help="re-run the settings wizard")
     ap.add_argument("--root", help="workspace folder for this run only")
     ap.add_argument("--port", type=int, help="web port for this run only")
+    ap.add_argument("--unlimited", action="store_true", help="remove the 25-step tool-call limit")
+    ap.add_argument("--max-steps", type=int, help="maximum tool-loop steps (0 for unlimited)")
     a = ap.parse_args()
     try:
         cfg = load_config()
@@ -658,6 +687,13 @@ def main():
             cfg = wizard(cfg or dict(DEFAULTS), first_run=cfg is None)
         if a.root: OVERRIDE["root"] = a.root
         if a.port: OVERRIDE["port"] = a.port
+        if a.unlimited:
+            MAX_STEPS = None
+        elif a.max_steps is not None:
+            if a.max_steps < 0:
+                ap.error("--max-steps must be 0 or a positive integer")
+            MAX_STEPS = None if a.max_steps == 0 else a.max_steps
+        harness.MAX_STEPS = MAX_STEPS
         mode = "mcp" if a.mcp else "acp" if a.acp else "cli" if a.cli else "web" if a.web else menu(cfg)
         while mode == "setup":
             cfg = wizard(cfg, first_run=False)

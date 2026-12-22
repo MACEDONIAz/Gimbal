@@ -237,7 +237,7 @@ class ACPServer:
         harness.approve = approval
         stop_reason = "end_turn"
         try:
-            for _ in range(25):
+            for _ in harness.step_range():
                 if session["cancelled"]:
                     stop_reason = "cancelled"
                     break
