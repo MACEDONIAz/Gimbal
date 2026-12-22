@@ -92,10 +92,21 @@ def _markdown_inline(text, color=True):
         out = out.replace(f"\x00CODE{i}\x00", value)
     return out
 
+def _markdown_plain(text):
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\*\*|__|~~|[*_]", "", text)
+    return text.strip().replace(r"\|", "|")
+
 def _markdown_table(rows, color=True):
     if len(rows) < 2:
         return []
-    cells = [[cell.strip() for cell in re.split(r"\s*\|\s*", row.strip().strip("|"))] for row in rows]
+    def split_row(row):
+        row = row.strip().strip("|")
+        return [cell.strip().replace(r"\|", "|")
+                for cell in re.split(r"(?<!\\)\|", row)]
+
+    cells = [split_row(row) for row in rows]
     if not cells:
         return []
     width = max((len(row) for row in cells), default=0)
@@ -103,9 +114,9 @@ def _markdown_table(rows, color=True):
         return []
     cells = [row + [""] * (width - len(row)) for row in cells]
     # A separator row (for example, |---|---|) is not table content.
-    if len(cells) > 1 and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells[1]):
+    if len(cells) > 1 and all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in cells[1]):
         cells.pop(1)
-    col_widths = [max(len(re.sub(r"\*\*|__|~~|[*_`]", "", cell)) for cell in
+    col_widths = [max(len(_markdown_plain(cell)) for cell in
                        [row[i] for row in cells]) for i in range(width)]
     col_widths = [max(3, n) for n in col_widths]
     rendered = []
@@ -113,11 +124,14 @@ def _markdown_table(rows, color=True):
         parts = []
         plain_parts = []
         for i, cell in enumerate(row):
-            plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cell)
-            plain = re.sub(r"`([^`]+)`", r"\1", plain)
-            plain = re.sub(r"[*_~]", "", plain)
+            plain = _markdown_plain(cell)
             padded = plain.ljust(col_widths[i])
-            parts.append(bold(padded) if color and r == 0 else _markdown_inline(cell, color).ljust(col_widths[i]))
+            if color and r == 0:
+                rendered_cell = bold(padded)
+            else:
+                rendered_cell = _markdown_inline(cell, color)
+                rendered_cell += " " * max(0, col_widths[i] - len(plain))
+            parts.append(rendered_cell)
             plain_parts.append(padded)
         rendered.append("  " + " │ ".join(plain_parts if not color else parts))
         if r == 0:
@@ -187,6 +201,21 @@ def render_markdown(text, color=None, width=None):
             i += 1
             continue
 
+        setext = (i + 1 < len(lines)
+                  and re.fullmatch(r"\s*[=]{2,}\s*", lines[i + 1]))
+        if setext:
+            rendered.append("")
+            rendered.append(bold(line.strip()) if color else line.strip())
+            i += 2
+            continue
+        setext = (i + 1 < len(lines)
+                  and re.fullmatch(r"\s*-{2,}\s*", lines[i + 1]))
+        if setext:
+            rendered.append("")
+            rendered.append(bold(line.strip()) if color else line.strip())
+            i += 2
+            continue
+
         heading = re.match(r"^(#{1,6})\s+(.*)$", line)
         if heading:
             level = len(heading.group(1))
@@ -220,7 +249,10 @@ def render_markdown(text, color=None, width=None):
             while i < len(lines):
                 item = re.match(r"^\s*[-+*]\s+(.*)$", lines[i])
                 if item:
-                    rendered.append("  " + cyan("•") if color else "  •" + " " + _markdown_inline(item.group(1), color))
+                    if color:
+                        rendered.append("  " + cyan("•") + " " + _markdown_inline(item.group(1), color))
+                    else:
+                        rendered.append("  • " + _markdown_inline(item.group(1), color))
                     i += 1
                     continue
                 item = re.match(r"^\s*(\d+)[.)]\s+(.*)$", lines[i])
